@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.2.2
+
+### Project workflow
+
+- `zean verify-client` lists the axioms each audited theorem depends on,
+  directly or indirectly, under `theoremAxioms` in `report.json`. The report
+  includes theorems from declared client dependencies.
+  [Client proof replay](examples/client/README.md#capture-and-replay-in-one-command)
+- `Generated.lean` puts executable definitions before captured AIR and
+  correspondence certificates. Each binding occupies one line, and
+  consecutive switch cases line up vertically.
+  [Native tooling](docs/native-tooling.md#capture-and-translate)
+
+### AIR admission
+
+- Direct calls to file-level functions now accept `comptime` arguments of
+  a named exhaustive enum declared in the same file. Zean checks the
+  backing width (`u2` through `u8`), field names and literal tag values
+  against the hashed source. The specialization fingerprint includes the
+  selected tag.
+  [Source owners and calls](docs/admission.md#source-owners-and-calls)
+- Scalar AIR now supports Boolean negation (`not`). Both the native and
+  Lean decoders require a Boolean operand and result.
+- AIR admission errors identify missing or unexpected fields. When a
+  function exceeds the instruction limit, Zean reports its name,
+  instruction count, configured limit and hard ceiling.
+
+### Verification
+
+- Proofs using `air_binding%` can follow dataflow across register renumbering.
+  `MemoryAir.Bindings.resultOf` selects a result by type, operation and
+  operands. `MemoryCallMachine.Bindings.callResult` selects a call result
+  by callee ID. Both return `none` for missing or ambiguous matches.
+  [Checked local bindings](docs/verification.md#checked-local-bindings)
+- `ReadView.BaseAccessible.element_of_load` proves many-pointer indexing
+  into a partially initialized table given an accessible base and a
+  successful load at the selected index.
+  [Memory contracts](docs/verification.md#memory-and-fault-assumptions)
+- Import `Compiler.ZigAir.ResultDecision` to decide whether an execution
+  returned a particular value or fault. Only the observed side of
+  `Except` needs decidable equality.
+
 ## 0.2.1
 
 ### Project workflow

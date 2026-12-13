@@ -26,6 +26,7 @@ test "bounded length-based slices retain their original extent and overflow work
 test "integer extrema and byte copies retain their types and effects" {
     try @import("bulk_copy.zig").controls();
     try @import("byte_reads.zig").controls();
+    try @import("boolean_not.zig").controls();
 }
 test "integer switches keep typed disjoint cases and own each body" {
     try @import("integer_switch.zig").controls();
@@ -245,6 +246,10 @@ test "word swap retains source mapping and wraps the explicit word-pair contract
             }
         }
     }
+}
+
+test "standalone executables precede both certificates when their names overlap" {
+    try @import("certificate.zig").standaloneOrder();
 }
 
 fn tmpPath(ctx: *z.common.Context, tmp: std.testing.TmpDir) ![]const u8 {

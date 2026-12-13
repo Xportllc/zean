@@ -65,6 +65,7 @@ stack capacity needs a native argument.
 | `WordArray.Readable` | Live storage covering the word view |
 | `WordArray.Represents` | Initialized words corresponding to a list |
 | `WordArray.Initialized` | Initialized words with arbitrary contents |
+| `ReadView.BaseAccessible` | Live, aligned many-pointer base. Use `element_of_load` with a successful load at the selected index for a partially initialized table |
 | `ReadView.Represents` | Initialized readonly elements of a given type, layout, and extent |
 | `ReadView.Writable` | Writable declared leaf elements in typed slice geometry, including uninitialized destinations |
 | `ByteArray.Region` | Live byte storage and extent with the requested permissions, including fields in complete records |
@@ -116,6 +117,16 @@ from the generated program. `air_binding%` caches a selection with a
 kernel-checked equality. `Binding.Saved` combines a register binding with
 its stored value and, for mutable locals, its write capability. The invariant
 still has to establish dynamic lifetime IDs, including conditional allocations.
+
+Use `Bindings.resultOf code type operation` to select a typed producer with its
+actual operands. Use the selected register in the next operation to follow
+dataflow. An absent or ambiguous match yields `none`.
+
+In a call-machine proof, select the receiving register with
+`air_binding% ((Bindings.callResult caller.body calleeId).get (by decide)).register`.
+A missing call or multiple calls to the same function yields `none`. When a
+body has multiple matching calls, select the relevant subterm before looking
+up its result.
 
 For initialized writable slices, use `air_slice_finish [yourFacts]` after
 `air_vcgen`. It normalizes slice selections and reads, preserves initialization
