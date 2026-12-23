@@ -25,5 +25,9 @@ jobs:
       # Keep total verification memory below 8 GiB, including Zig and Lake.
       - name: Native Debug regressions
         run: zig build test -Doptimize=debug --maxrss 7516192768 --summary all
+      - name: Validator AIR Lean checks
+        run: |
+          zig build lean-module -j1 -Dlean-module=Compiler.Tests.ZigAir.RowValidatorAirTests
+          zig build lean-module -j1 -Dlean-module=Compiler.ZigAir.StaticByteSliceProofs
       - name: Portable release checks
         run: zig build check -j1 -Doptimize=fast --maxrss 7516192768 --summary all
