@@ -1,0 +1,518 @@
+/-
+// Copyright (C) 2026 OKcontract Pte. Ltd.
+// SPDX-License-Identifier: Apache-2.0
+-/
+import Compiler.ZigAir.AggregateCallClosure
+import Compiler.ZigAir.CapturedCallMachine
+
+/-! Decode a finite, acyclic closure of captured aggregate helpers. This
+reuses the captured control decoder, keeps its source guard instructions,
+and replaces memory loads and stores with the aggregate-aware operations. -/
+namespace Compiler.ZigAir.CapturedAggregateCalls
+open Memory Captured
+open CapturedCallMachine (Identity readIdentity)
+
+private def reference (ref : MemoryAir.Ref) : AggregateAir.Ref :=
+  match ref with
+  | .local id => .local id
+  | .constant value => .constant (.value value)
+
+private inductive DecodedPrim where
+  | memory (operation : MemoryAir.Prim)
+  | aggregate (operation : AggregateCallClosure.Prim)
+
+private def transport (slots : List Nat) (shared : Nat) : Control.Code Ty DecodedPrim MemoryAir.Ref loops →
+    AggregateCallClosure.Code loops
+  | .bind id type operation next =>
+    let decoded : AggregateCallClosure.Prim := match operation with
+      | .memory (.alloc type) =>
+        if slots.contains id then .returnSlotAlias shared else .local (.primitive (.memory (.alloc type)))
+      | .memory (.load pointer) => .local (.primitive (.load (reference pointer)))
+      | .memory (.store pointer value) => .local (.primitive (.store (reference pointer) (reference value)))
+      | .memory (.argument index) => .local (.primitive (.argument index))
+      | .memory (.fieldPointer pointer offset) => .local (.primitive (.fieldPointer (reference pointer) offset))
+      | .memory primitive => .local (.primitive (.memory primitive))
+      | .aggregate operation => operation
+    .bind id type decoded (transport slots shared next)
+  | .branch condition yes no => .branch (reference condition) (transport slots shared yes) (transport slots shared no)
+  | .block id type body next => .block id type (transport slots shared body) (transport slots shared next)
+  | .jump id value => .jump id (reference value)
+  | .ret value => .ret (reference value)
+  | .loop enabled id body => .loop enabled id (transport slots shared body)
+  | .repeat enabled target => .repeat enabled target
+
+private structure Entry (loops : Bool) where
+  identity : Identity
+  input : Input
+  function : AggregateCallClosure.Function loops
+  traps : Bool
+
+private def trapBody (input : Input) : Option (AggregateCallClosure.Code loops) := do
+  require input.guards.isEmpty
+  let indices ← input.root.mapM Raw.natural
+  require (decide indices.Nodup && indices.length ==
+    (input.table.filter fun inst => inst.boolAt "payloadVisited" == some true).length)
+  let body ← input.root.mapM fun id => do
+    let index ← id.natural
+    let inst ← input.table[index]?
+    require (inst.natAt "index" == some index && inst.boolAt "payloadVisited" == some true)
+    pure inst
+  let trap :: reversedPrefix := body.reverse | none
+  let .object fields := trap | none
+  let tag@(.object typeFields) ← trap.get "type" | none
+  require (typeFields.length == 1 && trap.textAt "tag" == some "trap" && tag.textAt "kind" == some "noreturn" &&
+    (fields.length == 4 || (fields.length == 5 && trap.boolAt "unsupportedPayload" == some true)))
+  let mut next := 0
+  for inst in reversedPrefix.reverse do
+    let .object fields := inst | none
+    let type ← inst.get "type"
+    if inst.textAt "tag" == some "arg" then
+      require (fields.length == 5 && (← inst.natAt "zirParameterIndex") == (← input.mapping[next]?) &&
+        (← typeOf 17 type) == (← input.parameters[next]?))
+      next := next + 1
+    else require (fields.length == 5 && inst.textAt "tag" == some "dbg_stmt" &&
+      inst.boolAt "debugOnly" == some true && type.textAt "kind" == some "void")
+  require (next == input.parameters.length)
+  pure (.bind (← trap.natAt "index") (.scalar .unit) (.local (.primitive .unreachable))
+    (.ret (.constant (.value (.scalar .unit)))))
+
+private def unionOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let result ← typeOf 17 (← inst.get "type")
+  if tag == "set_union_tag" then
+    let pointer ← inst.get "lhs"
+    let newTag ← inst.get "rhs"
+    let .pointer true false (.taggedUnion _ layout _) ← referenceType input.table pointer | none
+    require (result == .scalar .unit &&
+      (← referenceType input.table newTag) == .scalar (.enumeration layout.tag))
+    pure (.setUnionTag (reference (← Captured.reference pointer))
+      (reference (← Captured.reference newTag)))
+  else
+    let operand ← inst.get "operand"
+    let source ← referenceType input.table operand
+    let ref := reference (← Captured.reference operand)
+    if tag == "get_union_tag" then
+      let .taggedUnion _ layout _ := source | none
+      require (result == .scalar (.enumeration layout.tag))
+      pure (.getUnionTag ref)
+    else
+      let constructing := tag == "union_init"
+      let index ← inst.natAt "fieldIndex"
+      if tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_" then
+        let .pointer writable false (.taggedUnion _ _ alternatives) := source | none
+        let (value, field) ← alternatives[index]?
+        require (tag == "struct_field_ptr" || tag == "struct_field_ptr_index_" ++ toString index)
+        require (result == .pointer writable false field.type)
+        pure (.unionFieldPointer ref value)
+      else
+        let .taggedUnion _ _ alternatives := if constructing then result else source | none
+        let (value, field) ← alternatives[index]?
+        require ((if constructing then source else result) == field.type)
+        pure (if constructing then .unionInit result value ref else .unionField ref value)
+
+private def optionalRecordOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let .object props := inst | none
+  require (props.length == 5)
+  let operand ← inst.get "operand"
+  let source ← referenceType input.table operand
+  let result ← typeOf 17 (← inst.get "type")
+  let ref := reference (← Captured.reference operand)
+  match tag with
+  | "wrap_optional" =>
+    let .optionalObject child _ := result | none
+    require (OptionalRecordAir.byValue child && source == child)
+    pure (.wrapOptionalRecord result ref)
+  | "optional_payload" | "is_null" | "is_non_null" =>
+    let .optionalObject child _ := source | none
+    require (OptionalRecordAir.byValue child)
+    if tag == "optional_payload" then
+      require (result == child)
+      pure (.optionalRecordPayload ref)
+    else
+      require (result == .scalar .bool)
+      pure (.optionalRecordPresent (tag == "is_non_null") false ref)
+  | "optional_payload_ptr" | "optional_payload_ptr_set" | "is_null_ptr" | "is_non_null_ptr" =>
+    let .pointer writable false (.optionalObject child _) := source | none
+    require (OptionalRecordAir.byValue child)
+    if tag == "optional_payload_ptr_set" then
+      let .aggregate .. := child | none
+      require (writable && result == .pointer true false child)
+      pure (.setOptionalRecordPayloadPointer ref)
+    else if tag == "optional_payload_ptr" then
+      let .aggregate .. := child | none
+      require (result == .pointer writable false child)
+      pure (.optionalRecordPayloadPointer ref)
+    else
+      require (result == .scalar .bool)
+      pure (.optionalRecordPresent (tag == "is_non_null_ptr") true ref)
+  | _ => none
+
+private def recordOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let resultRaw ← inst.get "type"
+  let result ← typeOf 17 resultRaw
+  if tag == "aggregate_init" then
+    let .aggregate .. := result | none
+    let fields ← resultRaw.listAt "fields"
+    let elements ← inst.listAt "elements"
+    require (fields.length == elements.length)
+    let operands ← (fields.zip elements).mapM fun (field, element) => do
+      let declared ← field.get "type"
+      if (zeroStorage 17 declared).isSome then
+        singletonValue 17 declared element
+        pure none
+      else
+        let offset ← field.natAt "offset"
+        require ((← referenceType input.table element) == (← typeOf 17 declared))
+        pure (some (offset, reference (← Captured.reference element)))
+    pure (.recordInit result (operands.filterMap id))
+  else
+    let operand ← inst.get "operand"
+    let owner ← referenceType input.table operand
+    let .aggregate .. := owner | none
+    let fields ← (← referenceTypeRaw input.table operand).listAt "fields"
+    let selected ← fields[← inst.natAt "fieldIndex"]?
+    let offset ← selected.natAt "offset"
+    require (fieldType owner offset == some result &&
+      (← typeOf 17 (← selected.get "type")) == result)
+    pure (.recordField (reference (← Captured.reference operand)) offset result)
+
+/-- Interpret a small read-only array of scalar-field records. The source
+identity and all typed leaves must match its initial memory allocation. -/
+def staticRecordTable (raw : Raw) : Option StaticRecordTable.Table := do
+  let .object props := raw | none
+  require (props.length == 5 && raw.textAt "kind" == some "staticRecordTable")
+  let identity ← readIdentity (← raw.get "identity")
+  let .pointer false false source ← typeOf 17 (← raw.get "type") | none
+  let arrayWire ← raw.get "arrayType"
+  let array@(.array length child) ← typeOf 17 arrayWire | none
+  let .aggregate _ itemLayout fields := child | none
+  let abi ← array.layout
+  let rows ← raw.listAt "rows"
+  require (source == array && length == rows.length && 1 ≤ length && length ≤ 64 &&
+    1 ≤ fields.length && fields.length ≤ 16)
+  let declared ← (← arrayWire.get "child").listAt "fields"
+  require (declared.length == fields.length)
+  let symbol := s!"static:{identity.name.utf8ByteSize}:{identity.name}{identity.file.utf8ByteSize}:{identity.file}{identity.sha256}"
+  let cells : Cells ← rows.zipIdx.flatMapM fun (row, index) => do
+    let .object rowProps := row | none
+    let values ← row.listAt "fields"
+    require (rowProps.length == 3 && row.textAt "kind" == some "aggregate" &&
+      (← typeOf 17 (← row.get "type")) == child && values.length == fields.length)
+    (declared.zip values).mapM fun (field, value) => do
+      let offset ← field.natAt "offset"
+      let fieldTy ← typeOf 17 (← field.get "type")
+      let .constant result@(.scalar _) ← Captured.reference value | none
+      require (fieldType child offset == some fieldTy && result.hasType fieldTy)
+      pure (index * itemLayout.bytes + offset, result)
+  let table : StaticRecordTable.Table := ⟨symbol, child, length, abi, cells⟩
+  require (cells.valid table.owner)
+  pure table
+
+private def wordArrayOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let .object properties := inst | none
+  let result ← typeOf 17 (← inst.get "type")
+  if tag == "aggregate_init" then
+    let .array count child := result | none
+    let elements ← inst.listAt "elements"
+    require (properties.length == 5 && child == usize && count == elements.length &&
+      1 ≤ count && count ≤ 64)
+    pure (.wordArrayInit (← elements.mapM fun operand => do
+      require ((← referenceType input.table operand) == usize)
+      pure (reference (← Captured.reference operand))))
+  else
+    let lhs ← inst.get "lhs"
+    let rhs ← inst.get "rhs"
+    let .array count child ← referenceType input.table lhs | none
+    require (properties.length == 6 && result == usize && child == usize &&
+      1 ≤ count && count ≤ 64 && (← referenceType input.table rhs) == usize)
+    pure (.wordArrayElement (reference (← Captured.reference lhs))
+      (reference (← Captured.reference rhs)))
+
+private def byteCompareOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let .object properties := inst | none
+  if tag == "bit_cast" then
+    let operand ← inst.get "operand"
+    require (properties.length == 5 &&
+      (← referenceType input.table operand) == .array 4 (.scalar (.int false 8)) &&
+      (← typeOf 17 (← inst.get "type")) == .scalar (.int false 32))
+    pure (.bytesToU32 (reference (← Captured.reference operand)))
+  else
+    require (["cmp_eq", "cmp_neq"].contains tag && properties.length == 6 &&
+      (← typeOf 17 (← inst.get "type")) == .scalar .bool)
+    let lhs ← inst.get "lhs"
+    let rhs ← inst.get "rhs"
+    let .pointer _ true (.scalar (.int false 8)) ← referenceType input.table lhs | none
+    let .pointer _ true (.scalar (.int false 8)) ← referenceType input.table rhs | none
+    pure (.compareBytePointers (tag == "cmp_eq") (reference (← Captured.reference lhs))
+      (reference (← Captured.reference rhs)))
+
+private def overflowOperation (input : Input) (inst : Raw) (op : Scalar.Arithmetic) :
+    Option AggregateCallClosure.Prim := do
+  let .object properties := inst | none
+  require (properties.length == 6)
+  let type ← inst.get "type"
+  require (type.textAt "kind" == some "overflowTuple")
+  let result ← typeOf 17 type
+  let [number, _] ← type.listAt "fields" | none
+  let child ← typeOf 17 (← number.get "type")
+  let lhs ← inst.get "lhs"
+  let rhs ← inst.get "rhs"
+  require ((← referenceType input.table lhs) == child &&
+    (← referenceType input.table rhs) == child)
+  pure (.overflow op result (reference (← Captured.reference lhs))
+    (reference (← Captured.reference rhs)))
+
+private def vectorOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let .object properties := inst | none
+  let resultWire ← inst.get "type"
+  let result ← typeOf 17 resultWire
+  if tag == "cmp_vector" then
+    let lanes ← resultWire.natAt "length"
+    require (properties.length == 7 && result == Ty.registerVector true lanes)
+    let op ← match ← inst.textAt "operation" with
+      | "eq" => some Scalar.Comparison.eq
+      | "neq" => some Scalar.Comparison.ne
+      | "lt" => some Scalar.Comparison.lt
+      | "lte" => some Scalar.Comparison.le
+      | "gt" => some Scalar.Comparison.gt
+      | "gte" => some Scalar.Comparison.ge
+      | _ => none
+    let lhs ← inst.get "lhs"
+    let rhs ← inst.get "rhs"
+    require ((← referenceType input.table lhs) == Ty.registerVector false lanes &&
+      (← referenceType input.table rhs) == Ty.registerVector false lanes)
+    pure (.compareByteVectors op (reference (← Captured.reference lhs))
+      (reference (← Captured.reference rhs)))
+  else
+    let operand ← inst.get "operand"
+    let sourceWire ← referenceTypeRaw input.table operand
+    let source ← typeOf 17 sourceWire
+    let ref := reference (← Captured.reference operand)
+    if tag == "bit_cast" then
+      let .array lanes (.scalar (.int false 8)) := source | none
+      require (properties.length == 5 && result == Ty.registerVector false lanes)
+      pure (.asByteVector ref)
+    else
+      let lanes ← sourceWire.natAt "length"
+      require (properties.length == 6 && source == Ty.registerVector true lanes &&
+        result == .scalar .bool)
+      let op ← inst.textAt "operation"
+      require (op == "And" || op == "Or")
+      pure (.reduceMask (op == "And") ref)
+
+private def errorObjectOperation (input : Input) (inst : Raw) (tag : String) :
+    Option DecodedPrim := do
+  let .object properties := inst | none
+  require (properties.length == 5)
+  let operand ← inst.get "operand"
+  let source ← referenceType input.table operand
+  let result ← typeOf 17 (← inst.get "type")
+  let ref ← Captured.reference operand
+  if tag == "wrap_errunion_payload" || tag == "wrap_errunion_err" then
+    let .errorObject child allowed _ := result | none
+    let payload := tag == "wrap_errunion_payload"
+    if payload then require (source == child)
+    else
+      let .errorValue .tag names := source | none
+      require (names.all allowed.contains)
+    pure (.aggregate (.wrapAggregateError result payload (reference ref)))
+  else if ["errunion_payload_ptr_set", "unwrap_errunion_payload_ptr",
+      "is_err_ptr", "is_non_err_ptr"].contains tag then
+    let .pointer writable false (.errorObject child _ _) := source | none
+    if tag == "is_err_ptr" || tag == "is_non_err_ptr" then
+      require (result == .scalar .bool)
+      pure (.aggregate (.testErrorPointer (tag == "is_non_err_ptr") (reference ref)))
+    else
+      let setSuccess := tag == "errunion_payload_ptr_set"
+      require ((!setSuccess || writable) && result == .pointer writable false child)
+      pure (.aggregate (.errorPayloadPointer setSuccess (reference ref)))
+  else
+    let .errorObject child allowed _ := source | none
+    if tag == "is_err" || tag == "is_non_err" then
+      require (result == .scalar .bool)
+      pure (.memory (.testError (tag == "is_non_err") ref))
+    else
+      require (tag == "unwrap_errunion_payload" || tag == "unwrap_errunion_err")
+      let payload := tag == "unwrap_errunion_payload"
+      require (result == if payload then child else .errorValue .tag allowed)
+      pure (.memory (.unwrapError payload ref))
+
+def emptySlice (raw : Raw) : Option AggregateCallClosure.Prim := do
+  let .object fields := raw | none
+  require (fields.length == 4 && raw.textAt "kind" == some "emptySlice" && raw.natAt "length" == some 0)
+  require ((← typeOf 17 (← raw.get "type")) == StaticEmptySlice.type)
+  let origin@(.object originFields) ← raw.get "origin" | none
+  require (originFields.length == 4 && origin.textAt "kind" == some "unnamedConstant" &&
+    origin.natAt "byteOffset" == some 0)
+  let storage := Ty.array 0 StaticEmptySlice.byte
+  require ((← typeOf 17 (← origin.get "objectType")) == storage &&
+    (← typeOf 17 (← origin.get "pointerType")) == .pointer false false storage)
+  pure .staticEmptySlice
+
+def staticByteSlice (raw : Raw) : Option StaticByteSlice.Literal := do
+  let .object fields := raw | none
+  require (fields.length == 5 && raw.textAt "kind" == some "staticByteSlice" &&
+    (← typeOf 17 (← raw.get "type")) == StaticByteSlice.type)
+  let length ← raw.natAt "length"
+  require (1 ≤ length && length ≤ 256)
+  let origin@(.object originFields) ← raw.get "origin" | none
+  require (originFields.length == 4 && origin.textAt "kind" == some "unnamedConstant" &&
+    origin.natAt "byteOffset" == some 0)
+  let array := Ty.array length StaticByteSlice.byte
+  require ((← typeOf 17 (← origin.get "objectType")) == array &&
+    (← typeOf 17 (← origin.get "pointerType")) == .pointer false false array)
+  let bytes ← raw.listAt "bytes"
+  require (bytes.length == length)
+  pure ⟨← bytes.mapM fun rawByte => do
+    let byte ← rawByte.natural
+    require (byte < 256)
+    pure (UInt8.ofNat byte)⟩
+
+private def callArgument (table : List Raw) (parameter operand : Raw) :
+    Option AggregateCallClosure.CallArgument := do
+  require ((← referenceType table operand) == (← typeOf 17 parameter))
+  if operand.textAt "kind" == some "staticByteSlice" then
+    pure (.inr (← staticByteSlice operand))
+  else pure (.inl (reference (← Captured.reference operand)))
+
+private def refArgument : AggregateCallClosure.CallArgument → Option AggregateAir.Ref
+  | .inl ref => some ref
+  | .inr _ => none
+
+private def operation (earlier : List (Entry loops)) (input : Input) (inst : Raw) :
+    Option DecodedPrim := do
+  let tag ← inst.textAt "tag"
+  if tag == "ret" || tag == "ret_safe" then
+    let operand ← inst.get "operand"
+    require (input.returnType == StaticEmptySlice.type &&
+      (← (← inst.get "type").textAt "kind") == "noreturn")
+    pure (.aggregate (← emptySlice operand))
+  else if ["call", "call_never_inline", "call_never_tail"].contains tag then
+    let callee ← inst.get "callee"
+    require ((← callee.textAt "kind") == "function")
+    let identity ← readIdentity (← callee.get "identity")
+    let target ← earlier.findIdx? (·.identity == identity)
+    let entry ← earlier[target]?
+    let declaration := entry.input
+    let arguments ← callArgumentsWith (callArgument input.table) inst declaration.parameterTypes
+    let result ← inst.get "type"
+    require (arguments.length == declaration.parameters.length)
+    if entry.traps then require (result.textAt "kind" == some "noreturn")
+    else require ((← typeOf 17 result) == declaration.returnType)
+    if let some refs := arguments.mapM refArgument then
+      pure (.aggregate (.invoke target refs))
+    else pure (.aggregate (.invokeWithConstants target arguments))
+  else if ["get_union_tag", "set_union_tag", "union_init"].contains tag then
+    pure (.aggregate (← unionOperation input inst tag))
+  else if ["add_with_overflow", "sub_with_overflow", "mul_with_overflow"].contains tag then
+    let op := if tag == "add_with_overflow" then Scalar.Arithmetic.add
+      else if tag == "sub_with_overflow" then .sub else .mul
+    pure (.aggregate (← overflowOperation input inst op))
+  else if tag == "cmp_vector" || tag == "reduce" ||
+      (tag == "bit_cast" && (inst.get "type" >>= (·.textAt "kind")) == some "vector") then
+    pure (.aggregate (← vectorOperation input inst tag))
+  else if tag == "int_cast_safe" &&
+      (inst.get "type" >>= (·.textAt "kind")) == some "finiteEnum" then
+    let .object props := inst | none
+    let operand ← inst.get "operand"
+    let .scalar (.enumeration decl) ← typeOf 17 (← inst.get "type") | none
+    require (props.length == 5 && decl.width == 32 &&
+      (← referenceType input.table operand) == .scalar (.int false 32))
+    pure (.aggregate (.checkedEnum32 decl (reference (← Captured.reference operand))))
+  else if tag == "not" && (inst.get "type" >>= typeOf 17) == some (.scalar (.int false 32)) then
+    let .object props := inst | none
+    let operand ← inst.get "operand"
+    require (props.length == 5 && (← referenceType input.table operand) == .scalar (.int false 32))
+    pure (.aggregate (.complementU32 (reference (← Captured.reference operand))))
+  else if tag == "bit_cast" &&
+      (inst.get "type" >>= (·.textAt "kind")) == some "globalErrorSet" then
+    let .object properties := inst | none
+    let operand ← inst.get "operand"
+    let .errorValue .tag _ ← referenceType input.table operand | none
+    require (properties.length == 5 &&
+      (← typeOf 17 (← inst.get "type")) == .errorValue .globalTag [])
+    pure (.aggregate (.widenErrorTag (reference (← Captured.reference operand))))
+  else if let some bytes := byteCompareOperation input inst tag then
+    pure (.aggregate bytes)
+  else if let some operation := errorObjectOperation input inst tag then pure operation
+  else if tag == "load" && (match inst.get "type" >>= typeOf 17 with
+      | some (.array lanes (.scalar (.int false 8))) => 1 ≤ lanes && lanes ≤ 64
+      | _ => false) then
+    let .object properties := inst | none
+    let operand ← inst.get "operand"
+    let .pointer _ false child ← referenceType input.table operand | none
+    require (properties.length == 5 && child == (← typeOf 17 (← inst.get "type")))
+    pure (.aggregate (.local (.primitive (.loadBytes (reference (← Captured.reference operand))))))
+  else if tag == "ptr_elem_ptr" &&
+      (inst.get "lhs" >>= (·.textAt "kind")) == some "staticRecordTable" then
+    let .object props := inst | none
+    let table ← staticRecordTable (← inst.get "lhs")
+    let index ← inst.get "rhs"
+    require (props.length == 6 && (← referenceType input.table index) == usize &&
+      (← typeOf 17 (← inst.get "type")) == .pointer false false table.element)
+    pure (.aggregate (.staticElementPointer table (reference (← Captured.reference index))))
+  else if tag == "array_elem_val" ||
+      (tag == "aggregate_init" && (inst.get "type" >>= (·.textAt "kind")) == some "array") then
+    pure (.aggregate (← wordArrayOperation input inst tag))
+  else if tag == "aggregate_init" then
+    pure (.aggregate (← recordOperation input inst tag))
+  else if tag == "struct_field_val" then
+    pure (.aggregate (← (unionOperation input inst tag).orElse (fun _ => recordOperation input inst tag)))
+  else if (tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_") &&
+      (match inst.get "operand" >>= referenceType input.table with
+       | some (.pointer _ _ (.taggedUnion ..)) => true | _ => false) then
+    pure (.aggregate (← unionOperation input inst tag))
+  else if let some optional := optionalRecordOperation input inst tag then
+    pure (.aggregate optional)
+  else
+    if tag == "load" then
+      let .pointer _ _ child ← referenceType input.table (← inst.get "operand") | none
+      require ((← typeOf 17 (← inst.get "type")) == child)
+      match child with | .array .. | .record .. => none | _ => pure ()
+    if tag == "store" || tag == "store_safe" then
+      let .pointer true _ child ← referenceType input.table (← inst.get "lhs") | none
+      require (child == (← referenceType input.table (← inst.get "rhs")) &&
+        (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+      match child with | .array .. | .record .. => none | _ => pure ()
+    pure (.memory (← Captured.primitive input.mapping inst input.table))
+
+private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization) :
+    Option (List (AggregateCallClosure.Function loops)) := do
+  let entries ← records.foldlM (init := []) fun (earlier : List (Entry loops)) raw => do
+    let identity ← readIdentity raw
+    require (!earlier.any (·.identity == identity))
+    let traps := ((raw.get "signature" >>= (·.get "returnType")) >>= (·.textAt "kind")) == some "noreturn"
+    let input ← prepare raw .directCall optimization traps
+    let slots := input.table.filter fun inst =>
+      inst.boolAt "payloadVisited" == some true && inst.textAt "tag" == some "ret_ptr"
+    let slot := match input.returnType with
+      | .taggedUnion .. | .errorObject .. | .optionalObject (.aggregate ..) _ |
+        .optionalObject (.taggedUnion ..) _ | .optionalScalar _ => some input.returnType
+      | type => if AggregateAir.aggregateType type then some type else none
+    let body ← if traps then trapBody input else do
+      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input)
+        loops true input.table input.guards slot 1024 input.root
+      if slots.length ≤ 1 then pure (transport [] 0 decoded) else do
+        -- All ret_ptr instructions in a call refer to one caller-owned ABI slot.
+        -- Materialize it once before executing that callee, and keep it private
+        -- to the call through the same cleanup used for ordinary return slots.
+        let type ← slot
+        let ids ← slots.mapM (·.natAt "index")
+        let shared := 3 * input.table.length + input.guards.length + 256 * input.table.length
+        pure (.bind shared (.pointer true false type) (.local (.primitive (.memory (.alloc type))))
+          (transport ids shared decoded))
+    pure (earlier ++ [⟨identity, input, ⟨input.parameters, input.returnType, body⟩, traps⟩])
+  pure (entries.map Entry.function)
+
+def decode (records : List Raw) (optimization : Optimization := .releaseSafe) :
+    Option (List AggregateCallClosure.Function) := decodeWith false records optimization
+
+def decodeLooping (records : List Raw) (optimization : Optimization := .releaseSafe) :
+    Option (List (AggregateCallClosure.Function true)) := decodeWith true records optimization
+
+end Compiler.ZigAir.CapturedAggregateCalls

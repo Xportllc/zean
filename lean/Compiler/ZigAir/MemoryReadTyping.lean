@@ -13,7 +13,7 @@ theorem Value.boolean_value (value : Value) (typed : value.hasType (.scalar .boo
   | scalar scalar => cases scalar with
     | bool flag => exact ⟨flag, rfl⟩
     | int | enumTag | unit => simp [Value.type, Scalar.Value.type] at same
-  | errorValue | errorScalar | optionalScalar | optionalObject => simp [Value.type] at same
+  | errorValue | errorScalar | optionalScalar | errorObject | optionalObject | taggedUnion => simp [Value.type] at same
   | pointer type address =>
     change type = .scalar .bool at same
     subst type
@@ -39,7 +39,7 @@ theorem Value.unsigned_value (value : Value) (width : Nat)
       simp only [Value.hasType, Value.type, Scalar.Value.type, decide_true, Bool.true_and,
         Value.valid, Scalar.Value.valid, Scalar.Ty.contains, Scalar.Ty.lower, Scalar.Ty.upper] at typed
       exact of_decide_eq_true typed
-  | errorValue _ child payload | errorScalar _ child payload | optionalScalar child payload | optionalObject child _ payload =>
+  | errorObject _ _ _ _ payload | errorValue _ child payload | errorScalar _ child payload | optionalScalar child payload | optionalObject child _ payload | taggedUnion _ child _ _ payload =>
     simp [Value.hasType, Value.type] at typed
   | pointer type address =>
     change type = .scalar (.int false width) at same
@@ -68,7 +68,10 @@ theorem Cells.read_hasType (cells : Cells) (owner : Ty) (offset : Nat) (wanted :
     | errorValue kind allowed => exact cells.readLeaf_hasType owner offset (.errorValue kind allowed) value loaded
     | errorScalar child allowed => exact cells.readLeaf_hasType owner offset (.errorScalar child allowed) value loaded
     | optionalScalar child => exact cells.readLeaf_hasType owner offset (.optionalScalar child) value loaded
+    | errorObject child allowed layout => exact cells.readLeaf_hasType owner offset (.errorObject child allowed layout) value loaded
     | optionalObject child layout => exact cells.readLeaf_hasType owner offset (.optionalObject child layout) value loaded
+    | taggedUnion identity layout fields =>
+      exact cells.readLeaf_hasType owner offset (.taggedUnion identity layout fields) value loaded
     | pointer writable many child => exact cells.readLeaf_hasType owner offset (.pointer writable many child) value loaded
     | slice writable child =>
       cases pointerRead : cells.readLeaf owner offset (.pointer writable true child) with
@@ -76,7 +79,7 @@ theorem Cells.read_hasType (cells : Cells) (owner : Ty) (offset : Nat) (wanted :
       | ok pointer =>
         simp only [pointerRead, bind, Except.bind] at loaded
         cases pointer with
-        | scalar | errorValue | errorScalar | optionalScalar | optionalObject | slice => cases loaded
+        | scalar | errorValue | errorScalar | optionalScalar | errorObject | optionalObject | taggedUnion | slice => cases loaded
         | pointer type address =>
           cases lengthRead : cells.readLeaf owner (offset + 8) usize with
           | error fault => simp only [lengthRead] at loaded; cases loaded
@@ -117,7 +120,7 @@ theorem load_hasType_of_pointer (state : State) (pointer value : Value)
   have valid := (Bool.and_eq_true_iff.mp typed).2
   simp only [decide_eq_true_eq] at type
   cases pointer with
-  | scalar | errorValue | errorScalar | optionalScalar | optionalObject => cases type
+  | scalar | errorValue | errorScalar | optionalScalar | errorObject | optionalObject | taggedUnion => cases type
   | slice ty address length =>
     simp only [Value.type] at type
     subst ty
@@ -142,7 +145,7 @@ theorem Cells.read_slice_parts (cells : Cells) (owner : Ty) (offset : Nat) (writ
     | ok pointer =>
       simp only [pointerRead, bind, Except.bind] at loaded
       cases pointer with
-      | scalar | errorValue | errorScalar | optionalScalar | optionalObject | slice => cases loaded
+      | scalar | errorValue | errorScalar | optionalScalar | errorObject | optionalObject | taggedUnion | slice => cases loaded
       | pointer type data =>
         have pointerTyped := cells.readLeaf_hasType owner offset (.pointer writable true child) (.pointer type data) pointerRead
         have pointerType : type = .pointer writable true child :=

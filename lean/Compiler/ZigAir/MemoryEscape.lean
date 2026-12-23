@@ -11,13 +11,14 @@ mutual
 This conservative escape contract also retains the address of an empty slice. -/
 def Value.lifetimes : Value → List Nat
   | .pointer _ address | .slice _ address _ => [address.allocation]
-  | .optionalObject _ _ (some payload) => payload.lifetimes
+  | .errorObject _ _ _ _ (some payload) | .optionalObject _ _ (some payload) | .taggedUnion _ _ _ _ (some payload) => payload.lifetimes
   | _ => []
 termination_by structural value => value
 
 def ObjectValue.lifetimes : ObjectValue → List Nat
   | .leaf value => value.lifetimes
   | .fields fields => fieldLifetimes fields
+  | .uninitialized => []
 termination_by structural value => value
 
 def fieldLifetimes : List (Nat × ObjectValue) → List Nat

@@ -6,11 +6,12 @@ import Compiler.ZigAir.MemoryAir
 import Compiler.ZigAir.MemoryScalarBytes
 import Compiler.ZigAir.MemoryRecordFields
 import Compiler.ZigAir.MemoryByteRange
+import Compiler.ZigAir.MemoryInvalidationModel
 
 /-! Aggregate registers reuse the heap's sparse typed leaves. Missing leaves
 remain uninitialized through assignment, load and return; scalar reads still
-use `Memory.load`. The admitted aggregate transfers are whole root objects.
-Nested transfers remain outside this client. Integer byte-array casts preserve
+use `Memory.load`. Aggregate transfers use the exact declared root or subobject.
+Integer byte-array casts preserve
 their checked subobject address; array-to-slice conversion retains its extent.
 There is one heap, allocator, scalar interpreter and structured control engine.
 Source/AIR translation and native backend preservation remain separate. -/
@@ -26,23 +27,69 @@ inductive Register where
   | emptyBytes
   /-- Evaluated byte-array value, without pointer identity or padding. -/
   | bytes (data : List (BitVec 8))
+  /-- An evaluated word array. It has no address, padding, or uninitialized elements. -/
+  | words (data : List (BitVec 64))
+  | byteVector (data : List (BitVec 8))
+  | maskVector (data : List Bool)
+  /-- A typed pointer to a union payload. It retains the owner allocation and
+  the selected alternative. Ordinary memory primitives cannot reinterpret it. -/
+  | unionPayloadPointer (owner : Value) (tag : Nat)
+  | unionMemberPointer (owner : Value) (tag : Nat) (selected : Ty) (offset : Nat)
+  /-- A declared subobject of an optional record or aggregate error union.
+  The owner and relative offset allow the active variant to be rechecked. -/
+  | objectPayloadPointer (owner : Value) (selected : Ty) (offset : Nat)
   deriving DecidableEq, Repr
+
+/-- Compatibility constructor for clients that only use optional records. -/
+abbrev Register.optionalPayloadPointer := Register.objectPayloadPointer
 
 def aggregateType : Ty → Bool
   | type@(.aggregate ..) => type.layout.isSome
   | _ => false
 
+def unionPointerType (owner : Value) (tag : Nat) : Option Ty := do
+  let .pointer (.pointer writable false type) _ := owner | none
+  let child ← type.unionPayload tag
+  pure (.pointer writable false child)
+
+def unionMemberPointerType (owner : Value) (tag : Nat) (selected : Ty) (offset : Nat) : Option Ty := do
+  let .pointer writable false child ← unionPointerType owner tag | none
+  if acceptsView child offset selected then some (.pointer writable false selected) else none
+
+def objectPayloadPointerType (owner : Value) (selected : Ty) (offset : Nat) : Option Ty := do
+  let .pointer (.pointer writable false ownerType) _ := owner | none
+  let child ← match ownerType with
+    | .optionalObject child _ | .errorObject child _ _ => some child
+    | _ => none
+  let .aggregate .. := child | none
+  if acceptsView child offset selected then some (.pointer writable false selected) else none
+
 def Register.type : Register → Ty
   | .value primitive => primitive.type
   | .aggregate owner _ => owner
   | .bytes data => .array data.length (.scalar (.int false 8))
+  | .words data => .array data.length usize
+  | .byteVector lanes => Ty.registerVector false lanes.length
+  | .maskVector lanes => Ty.registerVector true lanes.length
   | .emptyBytes => .slice false (.scalar (.int false 8))
+  | .unionPayloadPointer owner tag => (unionPointerType owner tag).getD (.scalar .unit)
+  | .unionMemberPointer owner tag selected offset =>
+    (unionMemberPointerType owner tag selected offset).getD (.scalar .unit)
+  | .objectPayloadPointer owner selected offset =>
+    (objectPayloadPointerType owner selected offset).getD (.scalar .unit)
 
 def Register.valid : Register → Bool
   | .value primitive => primitive.valid
   | .aggregate owner cells => aggregateType owner && cells.valid owner
+  | .byteVector lanes => !lanes.isEmpty && lanes.length ≤ 64
+  | .maskVector lanes => !lanes.isEmpty && lanes.length ≤ 64
   | .bytes _ => true
+  | .words data => !data.isEmpty && data.length ≤ 64
   | .emptyBytes => true
+  | .unionPayloadPointer owner tag => (unionPointerType owner tag).isSome
+  | .unionMemberPointer owner tag selected offset =>
+    (unionMemberPointerType owner tag selected offset).isSome
+  | .objectPayloadPointer owner selected offset => (objectPayloadPointerType owner selected offset).isSome
 
 def Register.hasType (value : Register) (type : Ty) : Bool :=
   decide (value.type = type) && value.valid
@@ -69,31 +116,48 @@ def Ref.value (ref : Ref) (env : Env) : Except Fault Value := do
   | .emptyBytes => .error .unsupported
   | _ => .error .malformed
 
-/-- A whole-object transfer requires the exact root declaration. It neither
-reads undefined leaves as scalars nor manufactures padding bytes. -/
+def subobjectCells (cells : Cells) (offset bytes : Nat) : Cells :=
+  (cells.filter fun entry => decide (offset ≤ entry.1 ∧ entry.1 < offset + bytes)).map
+    (fun entry => (entry.1 - offset, entry.2))
+
+def replaceSubobjectCells (old value : Cells) (offset bytes : Nat) : Cells :=
+  (value.map fun entry => (offset + entry.1, entry.2)) ++ old.forget offset bytes
+
+/-- An aggregate snapshot takes the initialized leaves of an admitted view.
+Missing leaves and padding stay absent. -/
 def load (state : State) (pointer : Value) : Except Fault Register := do
   let .pointer (.pointer _ _ child) address := pointer | .error .malformed
   if aggregateType child then
     let some layout := child.layout | .error .unsupported
     let cell ← access state address layout false
-    if address.offset ≠ 0 ∨ cell.type ≠ child then .error .unsupported else
-    if !cell.cells.valid child then .error .malformed else
-    .ok (.aggregate child cell.cells)
+    if address.offset ≠ 0 ∨ cell.type ≠ child then
+      if !acceptsView cell.type address.offset child then .error .unsupported else
+      if !cell.cells.valid cell.type then .error .malformed else
+      let cells := subobjectCells cell.cells address.offset layout.bytes
+      if !cells.valid child then .error .malformed else .ok (.aggregate child cells)
+    else
+      if !cell.cells.valid child then .error .malformed else .ok (.aggregate child cell.cells)
   else return .value (← Memory.load state pointer)
 
 def store (state : State) (pointer : Value) (value : Register) : Except Fault State := do
   match value with
   | .value value => Memory.store state pointer value
   | .emptyBytes => .error .unsupported
-  | .bytes _ => .error .unsupported
+  | .bytes _ | .words _ | .byteVector _ | .maskVector _ => .error .unsupported
+  | .unionPayloadPointer .. | .unionMemberPointer .. | .objectPayloadPointer .. => .error .unsupported
   | .aggregate type cells =>
     let .pointer (.pointer writable _ child) address := pointer | .error .malformed
     if !writable then .error .readOnly else
     if child ≠ type ∨ !aggregateType type ∨ !cells.valid type then .error .malformed else
     let some layout := child.layout | .error .unsupported
     let cell ← access state address layout true
-    if address.offset ≠ 0 ∨ cell.type ≠ child then .error .unsupported else
-    .ok { state with heap := state.heap.replace address.allocation { cell with cells } }
+    if address.offset ≠ 0 ∨ cell.type ≠ child then
+      if !acceptsView cell.type address.offset child then .error .unsupported else
+      if !cell.cells.valid cell.type then .error .malformed else
+      let updated := replaceSubobjectCells cell.cells cells address.offset layout.bytes
+      if !updated.valid cell.type then .error .malformed else
+      .ok { state with heap := state.heap.replace address.allocation { cell with cells := updated } }
+    else .ok { state with heap := state.heap.replace address.allocation { cell with cells } }
 
 /-- Retain the declared array bound in addition to the existing provenance,
 alignment and element-extent checks. -/

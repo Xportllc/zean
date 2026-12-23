@@ -93,4 +93,24 @@ theorem finite_result (code : Code Ty Prim Ref) (env : Env Value) (state : State
   exact finished_unique sem args _ _ _ ((steps_iff_fuel sem args _ _).mpr ⟨fuel, done⟩)
     ((steps_iff_fuel sem args _ _).mpr ⟨budget, expected⟩)
 
+/-- A reached primitive fault returns its exact state from the finite
+evaluator, with any remaining code and pending block frames discarded. -/
+theorem eval_fault_after_reached_bind
+    (code : Code Ty Prim Ref) (entryEnv : Env Value) (entryState : State)
+    {id : Nat} {ty : Ty} {prim : Prim} {next : Code Ty Prim Ref true}
+    {env : Env Value} {state after : State} {frames : List (Frame Ty Prim Ref)}
+    {reason : Fault}
+    (reached : Steps sem args (.suspended ⟨code.enableLoops, entryEnv, entryState, []⟩)
+      (.suspended ⟨.bind id ty prim next, env, state, frames⟩))
+    (evaluated : sem.evalPrim prim args env state = (.error reason, after)) :
+    code.eval sem args entryEnv entryState = .fault reason after := by
+  have faulted : step sem args ⟨.bind id ty prim next, env, state, frames⟩ =
+      .finished (.fault reason after) := by
+    simp only [step, evaluated]
+  obtain ⟨fuel, done⟩ := run_fault_after_reached_step sem args reached faulted
+  have atFuel : run sem args fuel ⟨code.enableLoops, entryEnv, entryState, []⟩ =
+      .finished (.fault reason after) := by
+    simpa only [Nat.add_zero] using done 0
+  exact (finite_result sem args code entryEnv entryState fuel _ atFuel).symm
+
 end Compiler.ZigAir.Control.Machine

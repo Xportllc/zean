@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 -/
 import Compiler.ZigAir.AggregateAirProofs
+import Compiler.ZigAir.AggregateCallClosure
 
 namespace Compiler.ZigAir.AggregateAir.Tests
 open Memory
@@ -36,13 +37,58 @@ theorem nominal_and_field_identity_reject :
       [(0, .scalar (.int false 64)), (8, .scalar (.int false 64))])) ⟨0, 0⟩) = .error .unsupported ∧
     store state pointer (.aggregate owner [(8, .scalar (.int false 8 1))]) = .error .malformed := by decide +kernel
 
-def outer : Ty := .aggregate "Outer" ⟨32, 8⟩ [(8, .object owner)]
-def nested : State := ⟨[(0, ⟨16, outer, [], true, false⟩)], 1, 48⟩
+def outer : Ty := .aggregate "Outer" ⟨32, 8⟩
+  [(0, .scalar (.int false 64)), (8, .object owner), (24, .scalar (.int false 64))]
+def nested : State := ⟨[(0, ⟨16, outer, [(0, word 1), (8, word 7), (16, word 9), (24, word 2)],
+  true, false⟩)], 1, 48⟩
+def nestedPointer : Value := .pointer (.pointer true false owner) ⟨0, 8⟩
+def nestedAfter : State := { nested with
+  heap := [(0, ⟨16, outer, [(8, word 3), (0, word 1), (24, word 2)], true, false⟩)] }
 
-theorem nested_aggregate_copy_rejects_explicitly :
-    nested.valid = true ∧
-    load nested (.pointer (.pointer true false owner) ⟨0, 8⟩) = .error .unsupported ∧
-    store nested (.pointer (.pointer true false owner) ⟨0, 8⟩) partialValue = .error .unsupported := by decide +kernel
+theorem nested_aggregate_copy_preserves_siblings_and_absent_leaves :
+    nested.valid = true ∧ nestedAfter.valid = true ∧
+    load nested nestedPointer = .ok (.aggregate owner [(0, word 7), (8, word 9)]) ∧
+    store nested nestedPointer partialValue = .ok nestedAfter ∧
+    load nestedAfter nestedPointer = .ok partialValue ∧
+    Memory.load nestedAfter (.pointer (.pointer true false usize) ⟨0, 16⟩) = .error .uninitialized := by decide +kernel
+
+theorem overlapping_but_undeclared_aggregate_still_rejects :
+    load nested (.pointer (.pointer true false owner) ⟨0, 16⟩) = .error .unsupported ∧
+    store nested (.pointer (.pointer true false owner) ⟨0, 16⟩) partialValue = .error .unsupported := by decide +kernel
+
+private def unit : Ref := .constant (.value (.scalar .unit))
+private def ownerPointer : Ty := .pointer true false owner
+
+def snapshotHelper : AggregateCallClosure.Function := ⟨[ownerPointer], owner,
+  .bind 0 ownerPointer (.local (.primitive (.argument 0)))
+    (.bind 1 owner (.local (.primitive (.load (.local 0)))) (.ret (.local 1)))⟩
+
+def relayHelper : AggregateCallClosure.Function := ⟨[ownerPointer], owner,
+  .bind 0 ownerPointer (.local (.primitive (.argument 0)))
+    (.bind 1 owner (.invoke 0 [.local 0]) (.ret (.local 1)))⟩
+
+theorem nested_calls_return_the_snapshot :
+    AggregateCallClosure.run [snapshotHelper, relayHelper] 1 [.value nestedPointer] nested =
+      (.ok (.aggregate owner [(0, word 7), (8, word 9)]), nested) := by decide +kernel
+
+def failingHelper : AggregateCallClosure.Function := ⟨[ownerPointer], .scalar .unit,
+  .bind 0 ownerPointer (.local (.primitive (.argument 0)))
+    (.bind 1 (.scalar .unit) (.local (.primitive (.store (.local 0) (.constant partialValue))))
+      (.bind 2 (.scalar .unit) (.local (.primitive .unreachable)) (.ret unit)))⟩
+
+def callingWriter : AggregateCallClosure.Function := ⟨[ownerPointer], .scalar .unit,
+  .bind 0 ownerPointer (.local (.primitive (.argument 0)))
+    (.bind 1 (.scalar .unit) (.invoke 0 [.local 0])
+      (.bind 2 (.scalar .unit) (.local (.primitive
+        (.store (.local 0) (.constant (.aggregate owner [(0, word 20)]))))) (.ret unit)))⟩
+
+theorem call_fault_retains_its_write_and_skips_the_callers_write :
+    AggregateCallClosure.run [failingHelper, callingWriter] 1 [.value nestedPointer] nested =
+      (.error (.scalar .illegalBehavior), nestedAfter) := by decide +kernel
+
+theorem unlinked_helper_rejects :
+    AggregateCallClosure.run [relayHelper, snapshotHelper] 0 [.value nestedPointer] nested =
+      (.error .unsupported, nested) := by decide +kernel
 
 theorem declared_array_bound_precedes_larger_heap :
     arrayElementPointer ⟨[(0, ⟨16, .array 4 usize, [], true, false⟩)], 1, 48⟩

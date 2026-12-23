@@ -16,9 +16,18 @@ structure Layout where
   alignment : Nat
   deriving DecidableEq, Repr
 
+structure TaggedLayout where
+  abi : Layout
+  tag : Scalar.EnumDecl
+  tagOffset : Nat
+  payloadOffset : Nat
+  payloadBytes : Nat
+  deriving DecidableEq, Repr
+
 inductive ErrorValueKind where
   | tag
   | result
+  | globalTag
   deriving DecidableEq, Repr
 
 mutual
@@ -45,6 +54,9 @@ inductive Ty where
   /-- Atomic typed optional scalar. Its captured extent gives no rule for
   projecting payload/discriminator bytes; only admitted children have layouts. -/
   | optionalScalar (child : Scalar.Ty)
+  /-- A captured concrete error union with an aggregate success payload.
+  The active variant is atomic in the typed heap. -/
+  | errorObject (child : Ty) (allowed : List String) (layout : Layout)
   /-- A captured optional slice/record. The complete child declaration and
   optional extent are metadata; no payload/discriminator byte view is admitted. -/
   | optionalObject (child : Ty) (layout : Layout)
@@ -58,6 +70,9 @@ inductive Ty where
   byte-offset order. Field objects may be nested; direct whole-struct heap reads stay unsupported.
   Complete subobjects refine typed leaves in the existing heap, not a second object store. -/
   | aggregate (identity : String) (layout : Layout) (fields : List (Nat × Field))
+  /-- Atomic storage for a tagged union. Alternatives are keyed by the captured
+  numeric discriminator. Their payloads overlap in the native layout. -/
+  | taggedUnion (identity : String) (layout : TaggedLayout) (alternatives : List (Nat × Field))
   deriving Repr
 end
 

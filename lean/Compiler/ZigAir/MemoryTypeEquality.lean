@@ -15,6 +15,21 @@ private def Ty.decEq (a b : Ty) : Decidable (a = b) :=
     decidable_of_iff (a0 = b0) (by simp)
   | .optionalScalar a0, .optionalScalar b0 =>
     decidable_of_iff (a0 = b0) (by simp)
+  | .errorObject a0 a1 a2, .errorObject b0 b1 b2 =>
+    letI : Decidable (a0 = b0) := Ty.decEq a0 b0
+    decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2) (by simp)
+  | .errorObject .., .scalar .. | .scalar .., .errorObject ..
+  | .errorObject .., .optionalObject .. | .optionalObject .., .errorObject ..
+  | .errorObject .., .optionalScalar .. | .optionalScalar .., .errorObject ..
+  | .errorObject .., .errorValue .. | .errorValue .., .errorObject ..
+  | .errorObject .., .errorScalar .. | .errorScalar .., .errorObject ..
+  | .errorObject .., .pointer .. | .pointer .., .errorObject ..
+  | .errorObject .., .slice .. | .slice .., .errorObject ..
+  | .errorObject .., .array .. | .array .., .errorObject ..
+  | .errorObject .., .record .. | .record .., .errorObject ..
+  | .errorObject .., .aggregate .. | .aggregate .., .errorObject ..
+  | .errorObject .., .taggedUnion .. | .taggedUnion .., .errorObject .. =>
+    isFalse (by intro impossible; cases impossible)
   | .optionalObject a0 a1, .optionalObject b0 b1 =>
     letI : Decidable (a0 = b0) := Ty.decEq a0 b0
     decidable_of_iff (a0 = b0 ∧ a1 = b1) (by simp)
@@ -32,6 +47,20 @@ private def Ty.decEq (a b : Ty) : Decidable (a = b) :=
   | .aggregate a0 a1 a2, .aggregate b0 b1 b2 =>
     letI : Decidable (a2 = b2) := fieldsDecEq a2 b2
     decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2) (by simp)
+  | .taggedUnion a0 a1 a2, .taggedUnion b0 b1 b2 =>
+    letI : Decidable (a2 = b2) := fieldsDecEq a2 b2
+    decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2) (by simp)
+  | .taggedUnion .., .scalar .. | .scalar .., .taggedUnion ..
+  | .taggedUnion .., .errorValue .. | .errorValue .., .taggedUnion ..
+  | .taggedUnion .., .errorScalar .. | .errorScalar .., .taggedUnion ..
+  | .taggedUnion .., .optionalScalar .. | .optionalScalar .., .taggedUnion ..
+  | .taggedUnion .., .optionalObject .. | .optionalObject .., .taggedUnion ..
+  | .taggedUnion .., .pointer .. | .pointer .., .taggedUnion ..
+  | .taggedUnion .., .slice .. | .slice .., .taggedUnion ..
+  | .taggedUnion .., .array .. | .array .., .taggedUnion ..
+  | .taggedUnion .., .record .. | .record .., .taggedUnion ..
+  | .taggedUnion .., .aggregate .. | .aggregate .., .taggedUnion .. =>
+    isFalse (by intro impossible; cases impossible)
   | .errorValue a0 a1, .errorValue b0 b1 =>
     decidable_of_iff (a0 = b0 ∧ a1 = b1) (by simp)
   | .errorScalar a0 a1, .errorScalar b0 b1 =>

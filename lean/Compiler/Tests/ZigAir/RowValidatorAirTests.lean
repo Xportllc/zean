@@ -1,0 +1,115 @@
+/-
+// Copyright (C) 2026 OKcontract Pte. Ltd.
+// SPDX-License-Identifier: Apache-2.0
+-/
+import Compiler.ZigAir.CapturedAggregateCalls
+import Compiler.ZigAir.AggregateLoopMachine
+import Compiler.ZigAir.ResultDecision
+
+namespace Compiler.Tests.ZigAir.RowValidatorAirTests
+open Compiler.ZigAir Memory AggregateAir
+
+private def eventClass : Scalar.EnumDecl :=
+  ⟨"fixture.EventClass", "fixture.zig", "fixture", 32, [("first", 1), ("last", 4294967295)]⟩
+
+private def u32 : Ty := .scalar (.int false 32)
+private def value (word : Int) : Value := .scalar (.int false 32 word)
+
+private def convert (word : Int) : Except Fault Register :=
+  ((AggregateCallClosure.Prim.checkedEnum32 eventClass (.constant (.value (value word)))).eval
+    #[] [] (fun _ => none) {}).1
+
+example : (Ty.scalar (.enumeration eventClass)).layout = some ⟨4, 4⟩ := by decide +kernel
+
+example : convert 4294967295 = .ok (.value (.scalar (.enumTag eventClass 4294967295))) := by
+  decide +kernel
+
+example : convert 2 = .error (.scalar .safetyPanic) := by decide +kernel
+
+private def rule : Ty := .aggregate "fixture.Rule" ⟨4, 4⟩ [(0, .object u32)]
+
+private def table : StaticRecordTable.Table :=
+  ⟨"fixture.profile", rule, 2, ⟨8, 4⟩, [(0, value 17), (4, value 31)]⟩
+
+private def state (allocation : Allocation) : State := ⟨[(0, allocation)], 1, 24⟩
+
+example : (do let entry ← table.elementPointer (state (table.allocation 16)) 1
+              let field ← Memory.fieldPointer (state (table.allocation 16)) entry 0
+              Memory.load (state (table.allocation 16)) field) = .ok (value 31) := by
+  decide +kernel
+
+example : table.elementPointer (state { table.allocation 16 with writable := true }) 1 =
+    .error .memoryValidity := by decide +kernel
+
+example : table.elementPointer (state { table.allocation 16 with cells := [(0, value 17), (4, value 99)] }) 1 =
+    .error .memoryValidity := by decide +kernel
+
+example : table.elementPointer (state (table.allocation 16)) 2 = .error .sourceBounds := by
+  decide +kernel
+
+private def emptyState : State := state (StaticEmptySlice.allocation 16)
+private def emptyAddress : Address := ⟨0, 0⟩
+
+example : emptyState.valid = true := by decide +kernel
+
+example : StaticEmptySlice.resolve emptyState =
+    .ok (.slice StaticEmptySlice.type emptyAddress 0) := by decide +kernel
+
+example : StaticEmptySlice.resolve {} = .error .memoryValidity := by decide +kernel
+
+example : StaticEmptySlice.resolve (state { StaticEmptySlice.allocation 16 with writable := true }) =
+    .error .memoryValidity := by decide +kernel
+
+example :
+    (do
+      let slice ← StaticEmptySlice.resolve emptyState
+      let (slot, allocated) ← Memory.allocate emptyState StaticEmptySlice.type
+      let stored ← Memory.store allocated slot slice
+      let length ← Memory.pointerField true slot
+      Memory.load stored length) = .ok (.scalar (.int false 64 0)) := by decide +kernel
+
+example :
+    Memory.load emptyState (.pointer (.pointer false false StaticEmptySlice.byte) emptyAddress) =
+      .error .memoryValidity := by decide +kernel
+
+example :
+    AggregatePrimitives.compareBytePointers true emptyState
+      (.pointer (.pointer false true StaticEmptySlice.byte) emptyAddress)
+      (.pointer (.pointer false true StaticEmptySlice.byte) emptyAddress) =
+      .error .unsupported := by decide +kernel
+
+private def constantBytes : StaticByteSlice.Literal := ⟨[0, 7, 0]⟩
+private def byteState : State := state (constantBytes.allocation 16)
+private def bytePointer : Value := .pointer (.pointer false true StaticByteSlice.byte) ⟨0, 0⟩
+
+example : byteState.valid = true := by decide +kernel
+
+example : constantBytes.resolve byteState = .ok (.slice StaticByteSlice.type ⟨0, 0⟩ 3) := by
+  decide +kernel
+
+example : constantBytes.resolve (state { constantBytes.allocation 16 with cells := [] }) =
+    .error .memoryValidity := by decide +kernel
+
+example :
+    (do
+      let pointer ← Memory.elementPointer byteState bytePointer 1
+      Memory.load byteState pointer) = .ok (.scalar (.int false 8 7)) := by decide +kernel
+
+private def loadStaticLength : AggregateCallClosure.Function true :=
+  ⟨[StaticByteSlice.type], Memory.usize,
+   .bind 0 StaticByteSlice.type (.local (.primitive (.argument 0)))
+    (.bind 1 Memory.usize (.local (.primitive (.memory (.sliceLen (.local 0))))) (.ret (.local 1)))⟩
+
+private def callStaticLength : AggregateCallClosure.Function true :=
+  ⟨[], Memory.usize,
+   .bind 0 Memory.usize (.invokeWithConstants 0 [.inr constantBytes]) (.ret (.local 0))⟩
+
+private def staticLength : Except Fault Register :=
+  let program := #[loadStaticLength, callStaticLength]
+  match AggregateLoopMachine.advance program 9 (AggregateLoopMachine.start program 1 [] byteState) with
+  | .finished result _ => result
+  | .running _ => .error .unsupported
+
+example : staticLength = .ok (.value (.scalar (.int false 64 3))) := by decide +kernel
+
+end Compiler.Tests.ZigAir.RowValidatorAirTests

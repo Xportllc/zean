@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Synchronous capture of fresh AIR, before legalization or ownership transfer.
 //! Unsupported payloads are explicit. This file does not assert preservation.
+const codegen = @import("codegen.zig");
 const std = @import("std");
 const Air = @import("Air.zig");
 const Type = @import("Type.zig");
@@ -21,7 +22,7 @@ fn writeType(w: *Writer, ty: Type, zcu: *Zcu) Writer.Error!void {
 }
 
 // Capturing must not trigger analysis or read unresolved container layout storage.
-// Struct callers additionally exclude packed fields, whose offsets are not bytes.
+// Struct callers separately check whether field offsets are byte-addressable.
 fn resolvedLayout(ty: Type, zcu: *Zcu) bool {
     const unit: InternPool.AnalUnit = .wrap(.{ .type_layout = ty.toIntern() });
     if (std.debug.runtime_safety) zcu.outdated_lock.lockSharedUncancelable(zcu.comp.io);
@@ -33,9 +34,25 @@ fn resolvedLayout(ty: Type, zcu: *Zcu) bool {
 }
 
 fn resolvedStruct(ty: Type, zcu: *Zcu) ?InternPool.LoadedStructType {
-    if (zcu.intern_pool.indexToKey(ty.toIntern()) != .struct_type) return null;
-    const loaded = zcu.intern_pool.loadStructType(ty.toIntern());
-    if (!loaded.want_layout or loaded.layout == .@"packed" or !resolvedLayout(ty, zcu)) return null;
+    const ip = &zcu.intern_pool;
+    if (ip.indexToKey(ty.toIntern()) != .struct_type) return null;
+    const loaded = ip.loadStructType(ty.toIntern());
+    if (!resolvedLayout(ty, zcu)) return null;
+    if (loaded.layout == .@"packed") {
+        // A sole field identical to the backing integer occupies every bit.
+        // Multi-field or sub-byte packed values require a different memory view.
+        if (loaded.field_types.len != 1 or loaded.packed_backing_int_type == .none or
+            loaded.field_types.get(ip)[0] != loaded.packed_backing_int_type or
+            loaded.field_is_comptime_bits.get(ip, 0)) return null;
+        const backing: Type = .fromInterned(loaded.packed_backing_int_type);
+        if (backing.zigTypeTag(zcu) != .int) return null;
+        switch (backing.intInfo(zcu).bits) {
+            8, 16, 32, 64 => {},
+            else => return null,
+        }
+        if (ty.abiSize(zcu) != backing.abiSize(zcu) or
+            ty.abiAlignment(zcu) != backing.abiAlignment(zcu)) return null;
+    } else if (!loaded.want_layout) return null;
     return loaded;
 }
 
@@ -46,15 +63,44 @@ fn resolvedEnum(ty: Type, zcu: *Zcu) ?InternPool.LoadedEnumType {
     return loaded;
 }
 
+fn resolvedTaggedUnion(ty: Type, zcu: *Zcu) ?InternPool.LoadedUnionType {
+    const ip = &zcu.intern_pool;
+    if (ip.indexToKey(ty.toIntern()) != .union_type or !resolvedLayout(ty, zcu)) return null;
+    const loaded = ip.loadUnionType(ty.toIntern());
+    if (!loaded.want_layout or loaded.is_reified or loaded.layout != .auto or
+        loaded.tag_usage != .tagged or !loaded.has_runtime_tag) return null;
+    return loaded;
+}
+
 fn runtimeEnum(loaded: InternPool.LoadedEnumType, backing: Type, zcu: *Zcu) bool {
     if (loaded.nonexhaustive or loaded.field_names.len == 0 or loaded.field_names.len > 64 or backing.zigTypeTag(zcu) != .int)
         return false;
     const info = backing.intInfo(zcu);
-    return info.signedness == .unsigned and info.bits >= 2 and info.bits <= 8;
+    return info.signedness == .unsigned and ((info.bits >= 1 and info.bits <= 8) or info.bits == 32);
 }
 
-fn optionalByte(ty: Type, zcu: *Zcu) bool {
-    return ty.optionalChild(zcu).toIntern() == .u8_type;
+fn optionalScalar(ty: Type, zcu: *Zcu) bool {
+    const child = ty.optionalChild(zcu);
+    if (child.zigTypeTag(zcu) == .@"enum") {
+        const loaded = resolvedEnum(child, zcu) orelse return false;
+        return runtimeEnum(loaded, .fromInterned(loaded.int_tag_type), zcu) and
+            !ty.optionalReprIsPayload(zcu);
+    }
+    return switch (child.toIntern()) {
+        .u8_type, .u16_type, .u32_type, .u64_type, .usize_type, .i64_type, .u256_type => true,
+        else => false,
+    };
+}
+
+fn optionalAggregate(ty: Type, zcu: *Zcu) bool {
+    if (ty.zigTypeTag(zcu) != .optional) return false;
+    const child = ty.optionalChild(zcu);
+    const supported = switch (child.zigTypeTag(zcu)) {
+        .@"struct" => resolvedStruct(child, zcu) != null,
+        .@"union" => resolvedTaggedUnion(child, zcu) != null,
+        else => false,
+    };
+    return supported and resolvedLayout(ty, zcu) and !ty.optionalReprIsPayload(zcu);
 }
 
 fn admittedErrorPayload(payload: Type, zcu: *Zcu) bool {
@@ -63,18 +109,40 @@ fn admittedErrorPayload(payload: Type, zcu: *Zcu) bool {
     return bits > 0 and bits <= 64;
 }
 
+fn overflowTuple(ty: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    const tuple = switch (ip.indexToKey(ty.toIntern())) {
+        .tuple_type => |tuple| tuple,
+        else => return null,
+    };
+    const fields = tuple.types.get(ip);
+    if (fields.len != 2) return null;
+    for (tuple.values.get(ip)) |value| if (value != .none) return null;
+    const integer: Type = .fromInterned(fields[0]);
+    if (integer.zigTypeTag(zcu) != .int or fields[1] != Type.u1.toIntern()) return null;
+    return switch (integer.intInfo(zcu).bits) {
+        8, 16, 32, 64 => integer,
+        else => null,
+    };
+}
+
 fn layoutKnown(ty: Type, zcu: *Zcu, depth: u8, remaining: *usize) bool {
     if (depth >= 16 or remaining.* == 0) return false;
     remaining.* -= 1;
     return switch (ty.zigTypeTag(zcu)) {
         .int, .bool, .void, .pointer => true,
-        .optional => optionalByte(ty, zcu),
+        .optional => optionalScalar(ty, zcu) or (optionalAggregate(ty, zcu) and
+            layoutKnown(ty.optionalChild(zcu), zcu, depth + 1, remaining)),
         .@"enum" => known: {
             const loaded = resolvedEnum(ty, zcu) orelse break :known false;
             break :known layoutKnown(.fromInterned(loaded.int_tag_type), zcu, depth + 1, remaining);
         },
+        .error_union => resolvedStruct(ty.errorUnionPayload(zcu), zcu) != null and
+            layoutKnown(ty.errorUnionPayload(zcu), zcu, depth + 1, remaining),
         .array => layoutKnown(ty.childType(zcu), zcu, depth + 1, remaining),
+        .@"union" => resolvedTaggedUnion(ty, zcu) != null,
         .@"struct" => known: {
+            if (overflowTuple(ty, zcu) != null) break :known true;
             const loaded = resolvedStruct(ty, zcu) orelse break :known false;
             if (loaded.field_types.len > 64) break :known false;
             for (loaded.field_types.get(&zcu.intern_pool)) |field_ty| {
@@ -106,15 +174,18 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
         .void => try json(w, .{ .kind = "void" }),
         .noreturn => try json(w, .{ .kind = "noreturn" }),
         .optional => {
-            if (!optionalByte(ty, zcu))
-                return json(w, .{ .kind = "unsupported", .zigTypeTag = "optional" });
-            try w.writeAll("{\"kind\":\"optionalScalar\",\"child\":");
+            if (optionalScalar(ty, zcu)) {
+                try w.writeAll("{\"kind\":\"optionalScalar\",\"child\":");
+            } else if (optionalAggregate(ty, zcu)) {
+                try w.writeAll("{\"kind\":\"optionalRecord\",\"child\":");
+            } else return json(w, .{ .kind = "unsupported", .zigTypeTag = "optional" });
             try writeTypeDepth(w, ty.optionalChild(zcu), zcu, depth + 1, remaining);
             try w.writeAll(",\"layout\":");
             try writeLayout(w, ty, zcu);
             try w.writeByte('}');
         },
         .error_set => {
+            if (ty.toIntern() == .anyerror_type) return json(w, .{ .kind = "globalErrorSet" });
             const errors = switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
                 .error_set_type => |set| set.names,
                 else => return json(w, .{ .kind = "unsupported", .reason = "nonconcrete-error-set" }),
@@ -131,24 +202,35 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
         .error_union => {
             const payload = ty.errorUnionPayload(zcu);
             const scalar = admittedErrorPayload(payload, zcu);
-            if (payload.zigTypeTag(zcu) != .void and !scalar)
+            const object = resolvedStruct(payload, zcu) != null;
+            if (payload.zigTypeTag(zcu) != .void and !scalar and !object)
                 return json(w, .{ .kind = "unsupported", .reason = "nonvoid-error-union" });
-            try w.writeAll(if (scalar)
+            try w.writeAll(if (object)
+                "{\"kind\":\"errorObject\",\"errors\":"
+            else if (scalar)
                 "{\"kind\":\"errorScalar\",\"errors\":"
             else
                 "{\"kind\":\"errorStatus\",\"errors\":");
             try writeTypeDepth(w, ty.errorUnionSet(zcu), zcu, depth + 1, remaining);
-            if (scalar) {
+            if (scalar or object) {
                 try w.writeAll(",\"child\":");
                 try writeTypeDepth(w, payload, zcu, depth + 1, remaining);
+            }
+            if (object) {
+                var budget: usize = 1024;
+                if (layoutKnown(payload, zcu, 0, &budget)) {
+                    try w.writeAll(",\"layout\":");
+                    try writeLayout(w, ty, zcu);
+                    try w.print(",\"errorOffset\":{d},\"payloadOffset\":{d}", .{
+                        codegen.errUnionErrorOffset(payload, zcu), codegen.errUnionPayloadOffset(payload, zcu),
+                    });
+                }
             }
             try w.writeByte('}');
         },
         .@"enum" => {
             const loaded = resolvedEnum(ty, zcu) orelse
                 return json(w, .{ .kind = "unsupported", .reason = "unresolved-enum" });
-            const declaration = loaded.zir_index.unwrap() orelse
-                return json(w, .{ .kind = "unsupported", .reason = "generated-enum" });
             if (loaded.is_reified)
                 return json(w, .{ .kind = "unsupported", .reason = "reified-enum" });
             const tag_type: Type = .fromInterned(loaded.int_tag_type);
@@ -158,6 +240,13 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
                 return json(w, .{ .kind = "unsupported", .reason = "enum-field-limit" });
             remaining.* -= loaded.field_names.len;
             const ip = &zcu.intern_pool;
+            const declaration = loaded.zir_index.unwrap() orelse declaration: {
+                const owner = resolvedTaggedUnion(.fromInterned(loaded.owner_union), zcu) orelse
+                    return json(w, .{ .kind = "unsupported", .reason = "generated-enum-owner" });
+                if (owner.enum_tag_type != ty.toIntern() or !runtimeEnum(loaded, tag_type, zcu))
+                    return json(w, .{ .kind = "unsupported", .reason = "generated-enum" });
+                break :declaration owner.zir_index;
+            };
             const file = zcu.fileByIndex(declaration.resolveFile(ip));
             const source = file.source orelse
                 return json(w, .{ .kind = "unsupported", .reason = "missing-enum-source" });
@@ -188,6 +277,42 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             }
             try w.writeAll("]}");
         },
+        .@"union" => {
+            const loaded = resolvedTaggedUnion(ty, zcu) orelse
+                return json(w, .{ .kind = "unsupported", .reason = "tagged-union-layout" });
+            const ip = &zcu.intern_pool;
+            const tag: Type = .fromInterned(loaded.enum_tag_type);
+            const enum_decl = resolvedEnum(tag, zcu) orelse
+                return json(w, .{ .kind = "unsupported", .reason = "tagged-union-enum" });
+            const layout = ty.unionGetLayout(zcu);
+            if (!runtimeEnum(enum_decl, .fromInterned(enum_decl.int_tag_type), zcu) or
+                loaded.field_types.len != enum_decl.field_names.len or layout.tag_size != 1)
+                return json(w, .{ .kind = "unsupported", .reason = "tagged-union-discriminant" });
+            const file = zcu.fileByIndex(loaded.zir_index.resolveFile(ip));
+            const source = file.source orelse
+                return json(w, .{ .kind = "unsupported", .reason = "missing-union-source" });
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
+            const hex = std.fmt.bytesToHex(hash, .lower);
+            try w.writeAll("{\"kind\":\"taggedUnion\",\"containerLayout\":\"auto\",\"identity\":");
+            try json(w, .{ .name = loaded.fqn.toSlice(ip), .sourceFile = file.sub_file_path, .sourceSha256 = @as([]const u8, &hex) });
+            try w.writeAll(",\"layout\":");
+            try writeLayout(w, ty, zcu);
+            try w.print(",\"tagOffset\":{d},\"tagBytes\":{d},\"payloadOffset\":{d},\"payloadBytes\":{d},\"tagType\":", .{
+                layout.tagOffset(), layout.tag_size, layout.payloadOffset(), layout.payload_size,
+            });
+            try writeTypeDepth(w, tag, zcu, depth + 1, remaining);
+            try w.writeAll(",\"alternatives\":[");
+            for (loaded.field_types.get(ip), enum_decl.field_names.get(ip), 0..) |field_ty, name, i| {
+                if (i != 0) try w.writeByte(',');
+                try w.print("{{\"index\":{d},\"name\":", .{i});
+                try json(w, name.toSlice(ip));
+                try w.writeAll(",\"type\":");
+                try writeTypeDepth(w, .fromInterned(field_ty), zcu, depth + 1, remaining);
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}");
+        },
         .pointer => {
             const info = ty.ptrInfo(zcu);
             try w.writeAll("{\"kind\":\"pointer\",\"flags\":");
@@ -212,6 +337,15 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             if (ty.sentinel(zcu)) |sentinel| try writeRef(w, Air.internedToRef(sentinel.toIntern()), zcu) else try w.writeAll("null");
             try w.writeByte('}');
         },
+        .vector => {
+            const child = ty.childType(zcu);
+            const len = ty.vectorLen(zcu);
+            if (len == 0 or len > 64 or (child.toIntern() != Type.u8.toIntern() and child.toIntern() != Type.bool.toIntern()))
+                return json(w, .{ .kind = "unsupported", .reason = "vector-lane-type-or-count" });
+            try w.print("{{\"kind\":\"vector\",\"length\":{d},\"child\":", .{len});
+            try writeTypeDepth(w, child, zcu, depth + 1, remaining);
+            try w.writeByte('}');
+        },
         .array => {
             try w.print("{{\"kind\":\"array\",\"length\":{d},\"child\":", .{ty.arrayLen(zcu)});
             try writeTypeDepth(w, ty.childType(zcu), zcu, depth + 1, remaining);
@@ -222,6 +356,18 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             try w.writeByte('}');
         },
         .@"struct" => {
+            if (overflowTuple(ty, zcu)) |integer| {
+                try w.writeAll("{\"kind\":\"overflowTuple\",\"layout\":");
+                try writeLayout(w, ty, zcu);
+                try w.writeAll(",\"fields\":[");
+                for ([_]Type{ integer, Type.u1 }, 0..) |field, i| {
+                    if (i != 0) try w.writeByte(',');
+                    try w.print("{{\"index\":{d},\"offset\":{d},\"type\":", .{ i, ty.structFieldOffset(i, zcu) });
+                    try writeTypeDepth(w, field, zcu, depth + 1, remaining);
+                    try w.writeByte('}');
+                }
+                return w.writeAll("]}");
+            }
             const loaded = resolvedStruct(ty, zcu) orelse
                 return json(w, .{ .kind = "unsupported", .reason = "unresolved-or-packed-struct" });
             const ip = &zcu.intern_pool;
@@ -248,8 +394,12 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
                 if (i != 0) try w.writeByte(',');
                 try w.print("{{\"index\":{d},\"name\":", .{i});
                 try json(w, loaded.field_names.get(ip)[i].toSlice(ip));
-                try w.print(",\"offset\":{d},\"explicitAlignment\":", .{ty.structFieldOffset(i, zcu)});
-                try json(w, ty.explicitFieldAlignment(i, zcu).toByteUnits());
+                if (loaded.layout == .@"packed") {
+                    try w.writeAll(",\"offset\":0,\"explicitAlignment\":null");
+                } else {
+                    try w.print(",\"offset\":{d},\"explicitAlignment\":", .{ty.structFieldOffset(i, zcu)});
+                    try json(w, ty.explicitFieldAlignment(i, zcu).toByteUnits());
+                }
                 try w.writeAll(",\"type\":");
                 try writeTypeDepth(w, .fromInterned(field_ty), zcu, depth + 1, remaining);
                 try w.writeByte('}');
@@ -298,6 +448,140 @@ fn emptySliceOrigin(value: Value, zcu: *Zcu) ?InternPool.Key.Ptr.BaseAddr.Uav {
     return origin;
 }
 
+// Capture a complete, initialized anonymous byte array behind a const slice.
+// In particular, do not infer the initializer from a call to an equality helper.
+fn writeStaticByteSlice(w: *Writer, value: Value, ty: Type, zcu: *Zcu, remaining: *usize) Writer.Error!bool {
+    const ip = &zcu.intern_pool;
+    const info = ty.ptrInfo(zcu);
+    if (!info.flags.is_const or info.flags.is_volatile or ty.childType(zcu).toIntern() != .u8_type)
+        return false;
+    const length = value.sliceLen(zcu);
+    if (length == 0 or length > 256 or length > remaining.*) return false;
+    const slice = switch (ip.indexToKey(value.toIntern())) {
+        .slice => |s| s,
+        else => return false,
+    };
+    const pointer = switch (ip.indexToKey(slice.ptr)) {
+        .ptr => |p| p,
+        else => return false,
+    };
+    if (pointer.byte_offset != 0) return false;
+    const origin = switch (pointer.base_addr) {
+        .uav => |uav| uav,
+        else => return false,
+    };
+    const object: Value = .fromInterned(origin.val);
+    if (object.isUndef(zcu)) return false;
+    const array = object.typeOf(zcu);
+    if (array.zigTypeTag(zcu) != .array or array.sentinel(zcu) != null or
+        array.arrayLen(zcu) != length or array.childType(zcu).toIntern() != .u8_type)
+        return false;
+    const contents = switch (ip.indexToKey(origin.val)) {
+        .aggregate => |aggregate| aggregate.storage,
+        else => return false,
+    };
+    const count: usize = @intCast(length);
+    var bytes: [256]u8 = undefined;
+    for (bytes[0..count], 0..) |*byte, index| {
+        byte.* = switch (contents) {
+            .bytes => |data| data.at(index, ip),
+            .elems => |elements| std.math.cast(u8, Value.fromInterned(elements[index]).getUnsignedInt(zcu) orelse return false) orelse return false,
+            .repeated_elem => |element| std.math.cast(u8, Value.fromInterned(element).getUnsignedInt(zcu) orelse return false) orelse return false,
+        };
+    }
+    remaining.* -= count;
+    try w.writeAll("{\"kind\":\"staticByteSlice\",\"type\":");
+    try writeType(w, ty, zcu);
+    try w.print(",\"length\":{d},\"origin\":{{\"kind\":\"unnamedConstant\",\"byteOffset\":0,\"objectType\":", .{count});
+    try writeType(w, array, zcu);
+    try w.writeAll(",\"pointerType\":");
+    try writeType(w, .fromInterned(origin.orig_ty), zcu);
+    try w.writeAll("},\"bytes\":[");
+    for (bytes[0..count], 0..) |byte, index| {
+        if (index != 0) try w.writeByte(',');
+        try w.print("{d}", .{byte});
+    }
+    try w.writeAll("]}");
+    return true;
+}
+
+fn writeStaticRecordTable(
+    w: *Writer,
+    value: Value,
+    ty: Type,
+    zcu: *Zcu,
+    depth: u8,
+    remaining: *usize,
+) Writer.Error!bool {
+    const ip = &zcu.intern_pool;
+    const info = ty.ptrInfo(zcu);
+    if (info.flags.size != .one or !info.flags.is_const or info.flags.is_volatile)
+        return false;
+    const pointer = switch (ip.indexToKey(value.toIntern())) {
+        .ptr => |pointer| pointer,
+        else => return false,
+    };
+    if (pointer.byte_offset != 0) return false;
+    const nav = switch (pointer.base_addr) {
+        .nav => |index| ip.getNav(index),
+        else => return false,
+    };
+    const declaration = nav.analysis orelse return false;
+    const resolved = nav.resolved orelse return false;
+    if (!resolved.@"const" or resolved.@"threadlocal" or resolved.is_extern_decl or
+        resolved.value == .none)
+        return false;
+    const array: Type = .fromInterned(resolved.type);
+    if (array.zigTypeTag(zcu) != .array or array.sentinel(zcu) != null or
+        array.toIntern() != ty.childType(zcu).toIntern())
+        return false;
+    const element = array.childType(zcu);
+    const record = resolvedStruct(element, zcu) orelse return false;
+    if (record.field_types.len == 0 or record.field_types.len > 16) return false;
+    for (record.field_types.get(ip)) |field| {
+        const field_type: Type = .fromInterned(field);
+        switch (field_type.zigTypeTag(zcu)) {
+            .int, .bool => {},
+            .@"enum" => {
+                const loaded = resolvedEnum(field_type, zcu) orelse return false;
+                if (!runtimeEnum(loaded, .fromInterned(loaded.int_tag_type), zcu)) return false;
+            },
+            else => return false,
+        }
+    }
+    const count = array.arrayLen(zcu);
+    if (count == 0 or count > 64 or count * (record.field_types.len + 1) > remaining.*)
+        return false;
+    const elements = switch (ip.indexToKey(resolved.value)) {
+        .aggregate => |aggregate| aggregate.storage,
+        else => return false,
+    };
+    if (elements == .bytes) return false;
+    const file = zcu.fileByIndex(declaration.zir_index.resolveFile(ip));
+    const source = file.source orelse return false;
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
+    const hex = std.fmt.bytesToHex(hash, .lower);
+    try w.writeAll("{\"kind\":\"staticRecordTable\",\"identity\":");
+    try json(w, .{ .name = nav.fqn.toSlice(ip), .sourceFile = file.sub_file_path, .sourceSha256 = @as([]const u8, &hex) });
+    try w.writeAll(",\"type\":");
+    try writeType(w, ty, zcu);
+    try w.writeAll(",\"arrayType\":");
+    try writeType(w, array, zcu);
+    try w.writeAll(",\"rows\":[");
+    for (0..@as(usize, @intCast(count))) |index| {
+        if (index != 0) try w.writeByte(',');
+        const entry = switch (elements) {
+            .elems => |entries| entries[index],
+            .repeated_elem => |entry| entry,
+            .bytes => unreachable,
+        };
+        try writeValue(w, .fromInterned(entry), zcu, depth + 1, remaining);
+    }
+    try w.writeAll("]}");
+    return true;
+}
+
 fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize) Writer.Error!void {
     if (depth >= 16 or remaining.* == 0)
         return json(w, .{ .kind = "unsupported", .reason = "constant-expansion-limit" });
@@ -323,7 +607,7 @@ fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize)
         return w.writeByte('}');
     }
     if (ty.zigTypeTag(zcu) == .void) return json(w, .{ .kind = "unit" });
-    if (ty.zigTypeTag(zcu) == .optional and optionalByte(ty, zcu)) {
+    if (ty.zigTypeTag(zcu) == .optional and (optionalScalar(ty, zcu) or optionalAggregate(ty, zcu))) {
         if (zcu.intern_pool.indexToKey(value.toIntern()) != .opt)
             return json(w, .{ .kind = "unsupported", .reason = "optional-constant-storage" });
         try w.writeAll("{\"kind\":\"optionalValue\",\"type\":");
@@ -372,6 +656,23 @@ fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize)
             try w.writeAll("null");
         return w.writeByte('}');
     }
+    if (ty.zigTypeTag(zcu) == .@"union") {
+        if (resolvedTaggedUnion(ty, zcu) == null)
+            return json(w, .{ .kind = "unsupported", .reason = "union-constant-layout" });
+        const union_value = switch (zcu.intern_pool.indexToKey(value.toIntern())) {
+            .un => |union_value| union_value,
+            else => return json(w, .{ .kind = "unsupported", .reason = "union-constant-storage" }),
+        };
+        const payload: Value = .fromInterned(union_value.val);
+        if (union_value.tag == .none or payload.typeOf(zcu).zigTypeTag(zcu) != .void or payload.isUndef(zcu))
+            return json(w, .{ .kind = "unsupported", .reason = "union-constant-payload" });
+        const tag: Value = .fromInterned(union_value.tag);
+        const number = tag.backingInt(zcu).getUnsignedInt(zcu) orelse
+            return json(w, .{ .kind = "unsupported", .reason = "union-constant-tag" });
+        try w.print("{{\"kind\":\"unitUnion\",\"tag\":{d},\"type\":", .{number});
+        try writeType(w, ty, zcu);
+        return w.writeByte('}');
+    }
     if (ty.zigTypeTag(zcu) == .@"enum") {
         const loaded = resolvedEnum(ty, zcu) orelse
             return json(w, .{ .kind = "unsupported", .reason = "constant-type" });
@@ -392,6 +693,17 @@ fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize)
     if (ty.zigTypeTag(zcu) == .@"struct") {
         const loaded = resolvedStruct(ty, zcu) orelse
             return json(w, .{ .kind = "unsupported", .reason = "aggregate-type" });
+        if (loaded.layout == .@"packed") {
+            const backing = switch (zcu.intern_pool.indexToKey(value.toIntern())) {
+                .bitpack => |bitpack| bitpack.backing_int_val,
+                else => return json(w, .{ .kind = "unsupported", .reason = "packed-wrapper-storage" }),
+            };
+            try w.writeAll("{\"kind\":\"aggregate\",\"type\":");
+            try writeType(w, ty, zcu);
+            try w.writeAll(",\"fields\":[");
+            try writeValue(w, .fromInterned(backing), zcu, depth + 1, remaining);
+            return w.writeAll("]}");
+        }
         const aggregate = switch (zcu.intern_pool.indexToKey(value.toIntern())) {
             .aggregate => |aggregate| aggregate,
             else => return json(w, .{ .kind = "unsupported", .reason = "aggregate-storage" }),
@@ -421,6 +733,20 @@ fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize)
             try w.writeAll(",\"pointerType\":");
             try writeType(w, .fromInterned(origin.orig_ty), zcu);
             return w.writeAll("}}");
+        }
+        if (try writeStaticByteSlice(w, value, ty, zcu, remaining)) return;
+    }
+    if (ty.zigTypeTag(zcu) == .pointer) {
+        if (try writeStaticRecordTable(w, value, ty, zcu, depth, remaining)) return;
+        switch (zcu.intern_pool.indexToKey(value.toIntern())) {
+            .ptr => |pointer| return json(w, .{
+                .kind = "unsupported",
+                .reason = "pointer-constant-storage",
+                .baseKind = @tagName(pointer.base_addr),
+                .pointerSize = @tagName(ty.ptrInfo(zcu).flags.size),
+                .offset = pointer.byte_offset,
+            }),
+            else => {},
         }
     }
     if (ty.zigTypeTag(zcu) != .int and ty.zigTypeTag(zcu) != .bool)
@@ -564,6 +890,7 @@ fn collectBodyEntries(air: *const Air, gpa: std.mem.Allocator) !std.bit_set.Dyna
         visited.set(i);
         switch (air.instructions.items(.tag)[i]) {
             .block, .loop => try pending.appendSlice(gpa, air.unwrapBlock(index).body),
+            .dbg_inline_block => try pending.appendSlice(gpa, air.unwrapDbgBlock(index).body),
             .@"try", .try_cold => try pending.appendSlice(gpa, air.unwrapTry(index).else_body),
             .cond_br => {
                 const branch = air.unwrapCondBr(index);
@@ -631,6 +958,7 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .mul_safe,
         .mul_wrap,
         .div_trunc,
+        .rem,
         .min,
         .max,
         .bit_and,
@@ -656,6 +984,28 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeAll(",\"rhs\":");
             try writeRef(w, inst.data.bin_op.rhs, zcu);
         },
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow => {
+            const operands = air.extraData(Air.Bin, inst.data.ty_pl.payload).data;
+            try w.writeAll(",\"lhs\":");
+            try writeRef(w, operands.lhs, zcu);
+            try w.writeAll(",\"rhs\":");
+            try writeRef(w, operands.rhs, zcu);
+        },
+        .cmp_vector => {
+            const operands = air.extraData(Air.VectorCmp, inst.data.ty_pl.payload).data;
+            try w.writeAll(",\"lhs\":");
+            try writeRef(w, operands.lhs, zcu);
+            try w.writeAll(",\"rhs\":");
+            try writeRef(w, operands.rhs, zcu);
+            try w.writeAll(",\"operation\":");
+            try json(w, @tagName(operands.compareOperator()));
+        },
+        .reduce => {
+            try w.writeAll(",\"operand\":");
+            try writeRef(w, inst.data.reduce.operand, zcu);
+            try w.writeAll(",\"operation\":");
+            try json(w, @tagName(inst.data.reduce.operation));
+        },
         .memcpy, .memmove => {
             try w.writeAll(",\"lhs\":");
             try writeRef(w, inst.data.bin_op.lhs, zcu);
@@ -671,7 +1021,7 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
                 break;
             }
         },
-        .ret, .ret_safe, .ret_load, .is_err, .is_non_err, .is_null, .is_non_null => {
+        .ret, .ret_safe, .ret_load, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr, .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr, .is_named_enum_value => {
             try w.writeAll(",\"operand\":");
             try writeRef(w, inst.data.un_op, zcu);
         },
@@ -679,13 +1029,63 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeAll(",\"operand\":");
             try writeRef(w, inst.data.ty_op.operand, zcu);
         },
-        .unwrap_errunion_payload, .unwrap_errunion_err, .wrap_errunion_payload, .wrap_errunion_err, .optional_payload, .wrap_optional => {
+        .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .wrap_errunion_payload, .wrap_errunion_err, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional => {
             try w.writeAll(",\"operand\":");
             try writeRef(w, inst.data.ty_op.operand, zcu);
         },
         .alloc => try w.writeAll(",\"allocationKind\":\"stack\""),
-        .unreach => {},
-        .struct_field_ptr => {
+        .unreach, .ret_ptr, .trap => {},
+        .array_elem_val => {
+            try w.writeAll(",\"lhs\":");
+            try writeRef(w, inst.data.bin_op.lhs, zcu);
+            try w.writeAll(",\"rhs\":");
+            try writeRef(w, inst.data.bin_op.rhs, zcu);
+        },
+        .aggregate_init => aggregate: {
+            const info = inst.data.ty_pl;
+            const ty = info.ty.toType();
+            const count = count: {
+                if (ty.zigTypeTag(zcu) == .array and ty.sentinel(zcu) == null and
+                    (ty.childType(zcu).toIntern() == .u64_type or
+                        ty.childType(zcu).toIntern() == .usize_type))
+                {
+                    const length = ty.arrayLen(zcu);
+                    if (length > 0 and length <= 64) break :count @as(usize, @intCast(length));
+                }
+                if (resolvedStruct(ty, zcu)) |record| break :count record.field_types.len;
+                try w.writeAll(",\"unsupportedPayload\":true");
+                break :aggregate;
+            };
+            if (count > 64 or info.payload > air.extra.items.len or
+                count > air.extra.items.len - info.payload)
+            {
+                try w.writeAll(",\"unsupportedPayload\":true");
+                break :aggregate;
+            }
+            const elements: []const Air.Inst.Ref = @ptrCast(air.extra.items[info.payload..][0..count]);
+            try w.writeAll(",\"elements\":[");
+            for (elements, 0..) |element, i| {
+                if (i != 0) try w.writeByte(',');
+                try writeRef(w, element, zcu);
+            }
+            try w.writeByte(']');
+        },
+        .get_union_tag => {
+            try w.writeAll(",\"operand\":");
+            try writeRef(w, inst.data.ty_op.operand, zcu);
+        },
+        .set_union_tag => {
+            try w.writeAll(",\"lhs\":");
+            try writeRef(w, inst.data.bin_op.lhs, zcu);
+            try w.writeAll(",\"rhs\":");
+            try writeRef(w, inst.data.bin_op.rhs, zcu);
+        },
+        .union_init => {
+            const init = air.extraData(Air.UnionInit, inst.data.ty_pl.payload).data;
+            try w.print(",\"fieldIndex\":{d},\"operand\":", .{init.field_index});
+            try writeRef(w, init.init, zcu);
+        },
+        .struct_field_ptr, .struct_field_val => {
             const field = air.extraData(Air.StructField, inst.data.ty_pl.payload).data;
             try w.writeAll(",\"operand\":");
             try writeRef(w, field.struct_operand, zcu);
@@ -713,6 +1113,10 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .block, .loop => {
             try w.writeAll(",\"body\":");
             try writeIndices(w, air.unwrapBlock(index).body);
+        },
+        .dbg_inline_block => {
+            try w.writeAll(",\"body\":");
+            try writeIndices(w, air.unwrapDbgBlock(index).body);
         },
         .repeat => try w.print(",\"target\":{d}", .{@backingInt(inst.data.repeat.loop_inst)}),
         .br => {
@@ -759,7 +1163,7 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeAll("],\"elseBody\":");
             try writeIndices(w, cases.elseBody());
         },
-        .dbg_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
+        .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
             try w.writeAll(",\"debugOnly\":true");
         },
         else => try w.writeAll(",\"unsupportedPayload\":true"),

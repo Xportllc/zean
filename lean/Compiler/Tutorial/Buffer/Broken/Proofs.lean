@@ -47,4 +47,55 @@ theorem repaired_boundaries :
     (V2.Generated.fn_replace.run (arguments whole 3 99) caller).1 = .ok (.scalar (.bool false)) ∧
     (V2.Generated.fn_replace.run (arguments middle 1 99) caller).2.heap = caller.heap := ⟨rfl, rfl⟩
 
+namespace FaultOrder
+
+/-! A hand-composed sequence of AIR stores on the same caller buffer. The
+middle store can target the same one-past index as `boundary` or a valid word. -/
+
+private def storeWord (index : Nat) (value : BitVec 32) : Prim :=
+  .store (.constant (whole.pointer index)) (.constant (number value))
+
+private def remainingWrites (middleIndex : Nat) : Code :=
+  .bind 1 (.scalar .unit) (storeWord middleIndex 55)
+    (.bind 2 (.scalar .unit) (storeWord 1 77) (.ret (.constant (.scalar .unit))))
+
+private def writeSequence (middleIndex : Nat) : Program :=
+  ⟨[], .scalar .unit, .bind 0 (.scalar .unit) (storeWord 0 99) (remainingWrites middleIndex)⟩
+
+private abbrev emptyEnv : MemoryAir.Env := fun _ => none
+
+private def afterFirstWrite : State := (semantics.evalPrim (storeWord 0 99) [] emptyEnv caller).2
+
+private theorem fault_outcome :
+    (writeSequence 3).body.eval semantics [] emptyEnv caller = .fault .memoryValidity afterFirstWrite := by
+  have reached : Control.Machine.Steps semantics []
+      (.suspended ⟨(writeSequence 3).body.enableLoops, emptyEnv, caller, []⟩)
+      (.suspended ⟨(remainingWrites 3).enableLoops, emptyEnv.set 0 (.scalar .unit), afterFirstWrite, []⟩) := by
+    exact Control.Machine.Steps.bind_ok semantics [] rfl rfl (.refl _)
+  exact Control.Machine.eval_fault_after_reached_bind semantics [] (writeSequence 3).body
+    emptyEnv caller reached rfl
+
+/-- The first store survives the allocation-boundary fault and the scheduled
+last store leaves its target at the original value. -/
+theorem write_before_fault_survives_and_later_write_is_skipped :
+    ∃ after, (writeSequence 3).run [] caller = (.error .memoryValidity, after) ∧
+      load after (whole.pointer 0) = .ok (number 99) ∧
+      load after (whole.pointer 1) = .ok (number 20) ∧
+      load after (whole.pointer 2) = .ok (number 30) := by
+  refine ⟨afterFirstWrite, ?_, rfl, rfl, rfl⟩
+  have accepted : (writeSequence 3).accepts [] caller = true := rfl
+  unfold Program.run
+  rw [ite_eq_left accepted, fault_outcome]
+  rfl
+
+/-- With the middle store in bounds, the same last instruction writes `77`. -/
+theorem later_write_runs_without_fault :
+    ((writeSequence 2).run [] caller).1 = .ok (.scalar .unit) ∧
+      load ((writeSequence 2).run [] caller).2 (whole.pointer 0) = .ok (number 99) ∧
+      load ((writeSequence 2).run [] caller).2 (whole.pointer 1) = .ok (number 77) ∧
+      load ((writeSequence 2).run [] caller).2 (whole.pointer 2) = .ok (number 55) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+end FaultOrder
+
 end Compiler.Tutorial.Buffer.Broken

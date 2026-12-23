@@ -129,7 +129,7 @@ private def finiteEnum (raw : Raw) : Option Ty := do
 
 /-- Zero-storage declarations have no heap fields. Only validated automatic
 structures of zero-storage fields and exhaustive single-tag u0 enums qualify. -/
-private def zeroStorage : Nat → Raw → Option Unit
+def zeroStorage : Nat → Raw → Option Unit
   | 0, _ => none
   | fuel + 1, raw => do
     let _ ← identityName raw
@@ -163,8 +163,14 @@ private def pointerType (raw : Raw) (child : Ty) : Option Ty := do
   let writable := !(← flags.boolAt "isConst")
   require (!(← flags.boolAt "isVolatile") && !(← flags.boolAt "allowZero") &&
     (← flags.textAt "addressSpace") == "generic" && (← flags.get "vectorIndex").isNull &&
-    (← flags.get "alignment").isNull && (← raw.get "sentinel").isNull &&
+    (← raw.get "sentinel").isNull &&
     (← flags.natAt "hostSizeBytes") == 0 && (← flags.natAt "bitOffset") == 0)
+  let alignment ← flags.get "alignment"
+  if !alignment.isNull then
+    let .scalar (.int _ width) := child | none
+    let layout ← child.layout
+    require (size == "one" && [16,32,64].contains width &&
+      alignment.integer == some (Int.ofNat layout.alignment))
   let ty := if size == "slice" then Ty.slice writable child else Ty.pointer writable (size == "many") child
   layoutMatches (← raw.get "layout") ty
   layoutMatches (← raw.get "pointeeLayout") child
@@ -185,6 +191,10 @@ def typeOf : Nat → Raw → Option Ty
     | "void" => pure (.scalar .unit)
     | "bool" => pure (.scalar .bool)
     | "errorSet" => pure (.errorValue .tag (← errorNames raw))
+    | "globalErrorSet" =>
+      let .object fields := raw | none
+      require (fields.length == 1)
+      pure (.errorValue .globalTag [])
     | "errorStatus" => do
       let .object fields := raw | none
       require (fields.length == 2)
@@ -195,6 +205,35 @@ def typeOf : Nat → Raw → Option Ty
       let .scalar (type@(.int _ bits)) ← typeOf fuel child | none
       require (fields.length == 3 && childFields.length == 3 && 0 < bits && bits ≤ 64)
       pure (.errorScalar type (← errorNames (← raw.get "errors")))
+    | "errorObject" =>
+      let .object fields := raw | none
+      require (fields.length == 6)
+      let child@(.aggregate ..) ← typeOf fuel (← raw.get "child") | none
+      let payload ← child.layout
+      let allowed ← errorNames (← raw.get "errors")
+      require (!allowed.isEmpty)
+      let abi ← raw.get "layout"
+      let layout : Layout := ⟨← abi.natAt "bytes", ← abi.natAt "alignment"⟩
+      let errorOffset := if payload.alignment < 2 then 0 else (payload.bytes + 1) / 2 * 2
+      let payloadOffset := if payload.alignment < 2 then 2 else 0
+      require ((← raw.natAt "errorOffset") == errorOffset &&
+        (← raw.natAt "payloadOffset") == payloadOffset)
+      let type := Ty.errorObject child allowed layout
+      layoutMatches abi type
+      pure type
+    | "overflowTuple" =>
+      let .object props := raw | none
+      let [value, flag] ← raw.listAt "fields" | none
+      let .scalar integer@(.int signed width) ← typeOf fuel (← value.get "type") | none
+      require (props.length == 3 && [8, 16, 32, 64].contains width &&
+        (← value.natAt "index") == 0 && (← value.natAt "offset") == 0 &&
+        (← flag.natAt "index") == 1 && (← flag.natAt "offset") == width / 8 &&
+        (← typeOf fuel (← flag.get "type")) == .scalar (.int false 1))
+      let layout : Layout := ⟨width / 4, width / 8⟩
+      let type := Ty.aggregate ("overflow-tuple:" ++ toString signed ++ ":" ++ toString width)
+        layout [(0, .scalar integer), (width / 8, .scalar (.int false 1))]
+      layoutMatches (← raw.get "layout") type
+      pure type
     | "int" =>
       let bits ← raw.natAt "bits"
       let signed ← raw.textAt "signedness"
@@ -204,11 +243,35 @@ def typeOf : Nat → Raw → Option Ty
       let .object fields := raw | none
       let child@(.object childFields) ← raw.get "child" | none
       let abi@(.object layoutFields) ← raw.get "layout" | none
-      require (fields.length == 3 && childFields.length == 3 && layoutFields.length == 3 &&
-        (← typeOf fuel child) == .scalar (.int false 8))
-      let type := Ty.optionalScalar (.int false 8)
+      let .scalar scalar ← typeOf fuel child | none
+      require (fields.length == 3 && layoutFields.length == 3 && match scalar with
+        | .int signed width => childFields.length == 3 &&
+          (if signed then width == 64 else [8, 16, 32, 64, 256].contains width)
+        | .enumeration _ => child.textAt "kind" == some "finiteEnum"
+        | _ => false)
+      let type := Ty.optionalScalar scalar
       layoutMatches abi type
       pure type
+    | "optionalRecord" =>
+      let .object properties := raw | none
+      let abi@(.object geometry) ← raw.get "layout" | none
+      require (properties.length == 3 && geometry.length == 3)
+      let child ← typeOf fuel (← raw.get "child")
+      require (match child with | .aggregate .. | .taggedUnion .. => true | _ => false)
+      let payload ← child.layout
+      let layout : Layout := ⟨← abi.natAt "bytes", ← abi.natAt "alignment"⟩
+      require (layout.bytes == payload.bytes + payload.alignment &&
+        layout.alignment == payload.alignment)
+      let type := Ty.optionalObject child layout
+      layoutMatches abi type
+      pure type
+    | "vector" =>
+      let .object props := raw | none
+      let lanes ← raw.natAt "length"
+      let child ← typeOf fuel (← raw.get "child")
+      require (props.length == 3 && 1 ≤ lanes && lanes ≤ 64 &&
+        (child == .scalar .bool || child == .scalar (.int false 8)))
+      pure (Ty.registerVector (child == .scalar .bool) lanes)
     | "pointer" => pointerType raw (← typeOf fuel (← raw.get "child"))
     | "array" =>
       require (← raw.get "sentinel").isNull
@@ -217,8 +280,34 @@ def typeOf : Nat → Raw → Option Ty
       pure ty
     | "enum" => opaqueEnum raw
     | "finiteEnum" => finiteEnum raw
+    | "taggedUnion" =>
+      let .object properties := raw | none
+      require (properties.length == 10 && (← raw.textAt "containerLayout") == "auto")
+      let name ← identityName raw
+      let identity ← raw.get "identity"
+      let .scalar (.enumeration tag) ← finiteEnum (← raw.get "tagType") | none
+      let abi ← raw.get "layout"
+      let layout : TaggedLayout := ⟨⟨← abi.natAt "bytes", ← abi.natAt "alignment"⟩,
+        tag, ← raw.natAt "tagOffset", ← raw.natAt "payloadOffset", ← raw.natAt "payloadBytes"⟩
+      require ((← raw.natAt "tagBytes") == 1)
+      let cases ← raw.listAt "alternatives"
+      require (!cases.isEmpty && cases.length ≤ 64)
+      let alternatives ← cases.zipIdx.mapM fun (field, index) => do
+        let .object properties := field | none
+        require (properties.length == 3 && (← field.natAt "index") == index)
+        let caseName ← field.textAt "name"
+        let (_, value) ← tag.tags.find? (fun entry => entry.1 == caseName)
+        let payload ← field.get "type"
+        let child ← if (zeroStorage fuel payload).isSome then pure (.scalar .unit)
+          else typeOf fuel payload
+        pure (value, Field.object child)
+      let nominal := "union:" ++ name ++ ":" ++ (← identity.textAt "sourceSha256")
+      let type := Ty.taggedUnion nominal layout alternatives
+      layoutMatches abi type
+      pure type
     | "struct" =>
-      require (["auto", "extern"].contains (← raw.textAt "containerLayout"))
+      let container ← raw.textAt "containerLayout"
+      require (["auto", "extern", "packed"].contains container)
       let identity ← raw.get "identity"
       let name ← identity.textAt "name"
       require (!name.isEmpty && !(← identity.textAt "sourceFile").isEmpty &&
@@ -231,9 +320,13 @@ def typeOf : Nat → Raw → Option Ty
       let names ← rawFields.mapM (·.textAt "name")
       require (decide names.Nodup)
       let fields ← rawFields.zipIdx |>.mapM fun (rawField, index) => do
-        require ((← rawField.natAt "index") == index && (← rawField.get "explicitAlignment").isNull &&
-          !(← rawField.textAt "name").isEmpty)
+        require ((← rawField.natAt "index") == index && !(← rawField.textAt "name").isEmpty)
         let offset ← rawField.natAt "offset"
+        let explicit ← rawField.get "explicitAlignment"
+        if !explicit.isNull then
+          let alignment ← explicit.natural
+          require (container != "packed" && [1, 2, 4, 8, 16].contains alignment &&
+            layout.alignment % alignment == 0 && offset % alignment == 0)
         let captured ← rawField.get "type"
         if (captured.get "layout" >>= (·.natAt "bytes")) == some 0 then
           require (offset ≤ layout.bytes)
@@ -245,6 +338,12 @@ def typeOf : Nat → Raw → Option Ty
           pure (some (offset, field))
       let stored := fields.filterMap id
       require (!stored.isEmpty)
+      if container == "packed" then
+        require (rawFields.length == 1)
+        let [entry] := stored | none
+        let .scalar integer := entry.2 | none
+        let .int _ width := integer | none
+        require (entry.1 == 0 && [8,16,32,64].contains width && (Ty.scalar integer).layout == some layout)
       let ty := Ty.aggregate name layout (stored.foldr insertField [])
       layoutMatches rawLayout ty
       pure ty
@@ -264,25 +363,40 @@ private def scalarLiteral (raw : Raw) : Option Scalar.Value := do
   require value.valid
   pure value
 
+private def enumLiteral (raw : Raw) : Option Scalar.Value := do
+  let .object fields := raw | none
+  require (fields.length == 3 && raw.textAt "kind" == some "enumTag")
+  let .enumeration decl ← scalarType (← raw.get "type") | none
+  let tag ← raw.natAt "value"
+  require (decl.hasTag tag)
+  pure (.enumTag decl tag)
+
 def reference (raw : Raw) : Option Ref := do
   let kind ← raw.textAt "kind"
   match kind with
   | "instruction" => pure (.local (← raw.natAt "index"))
   | "unit" => pure (.constant (.scalar .unit))
-  | "enumTag" => do
-    let .object fields := raw | none
-    require (fields.length == 3)
-    let .enumeration decl ← scalarType (← raw.get "type") | none
-    let tag ← raw.natAt "value"
-    require (decl.hasTag tag)
-    pure (.constant (.scalar (.enumTag decl tag)))
+  | "enumTag" => pure (.constant (.scalar (← enumLiteral raw)))
+  | "unitUnion" => do
+    let .object props := raw | none
+    let type@(.taggedUnion identity layout alternatives) ← typeOf 17 (← raw.get "type") | none
+    let tag ← raw.natAt "tag"
+    require (props.length == 3 && type.unionPayload tag == some (.scalar .unit))
+    pure (.constant (.taggedUnion identity layout alternatives tag (some (.leaf (.scalar .unit)))))
   | "errorValue" | "errorStatus" => do
     let .object fields := raw | none
-    let .errorValue status allowed ← typeOf 17 (← raw.get "type") | none
-    require (fields.length == 3 && ((kind == "errorStatus") == (status == .result)))
+    require (fields.length == 3)
+    let type ← typeOf 17 (← raw.get "type")
     let name ← raw.get "name"
     let named ← if name.isNull then pure none else pure (some (← name.text))
-    let value := Value.errorValue status allowed named
+    let value ← match type with
+      | .errorValue status allowed => do
+        require ((kind == "errorStatus") == (status == .result))
+        pure (Value.errorValue status allowed named)
+      | .errorObject child allowed layout => do
+        require (kind == "errorStatus" && named.isSome)
+        pure (Value.errorObject child allowed layout named none)
+      | _ => none
     require value.valid
     pure (.constant value)
   | "errorScalar" => do
@@ -305,22 +419,30 @@ def reference (raw : Raw) : Option Ref := do
     pure (.constant value)
   | "optionalValue" => do
     let .object fields := raw | none
-    let .optionalScalar child ← typeOf 17 (← raw.get "type") | none
     require (fields.length == 3)
     let payload ← raw.get "payload"
+    let type ← typeOf 17 (← raw.get "type")
+    if let .optionalObject child layout := type then
+      require ((match child with | .aggregate .. | .taggedUnion .. => true | _ => false) &&
+        payload.isNull)
+      return .constant (.optionalObject child layout none)
+    let .optionalScalar child := type | none
     let decoded ← if payload.isNull then pure none else do
-      let .object payloadFields := payload | none
-      let .object payloadType ← payload.get "type" | none
-      require (payloadFields.length == 3 && payloadType.length == 3 &&
-        (← payload.textAt "kind") == "constant")
-      let value ← scalarLiteral payload
+      let value ← match child with
+        | .enumeration _ => enumLiteral payload
+        | _ => do
+          let .object payloadFields := payload | none
+          let .object payloadType ← payload.get "type" | none
+          require (payloadFields.length == 3 && payloadType.length == 3 &&
+            (← payload.textAt "kind") == "constant")
+          scalarLiteral payload
       require (value.type == child)
       pure (some value)
     pure (.constant (.optionalScalar child decoded))
   | "constant" => pure (.constant (.scalar (← scalarLiteral raw)))
   | _ => none
 
-private def singletonValue : Nat → Raw → Raw → Option Unit
+def singletonValue : Nat → Raw → Raw → Option Unit
   | 0, _, _ => none
   | fuel + 1, declared, value => do
     let .object properties := value | none
@@ -339,15 +461,19 @@ private def singletonValue : Nat → Raw → Raw → Option Unit
 
 /-- A removed argument must still be a defined inhabitant of the exact
 singleton declaration. Remaining references keep their original order. -/
-def callArguments (inst : Raw) (parameters : List Raw) : Option (List Ref) := do
+def callArgumentsWith (decode : Raw → Raw → Option A)
+    (inst : Raw) (parameters : List Raw) : Option (List A) := do
   let raw ← inst.listAt "arguments"
   require (raw.length == parameters.length)
   let decoded ← (parameters.zip raw).mapM fun (parameter, value) => do
     if (zeroStorage 17 parameter).isSome then
       singletonValue 17 parameter value
       pure none
-    else pure (some (← reference value))
+    else pure (some (← decode parameter value))
   pure (decoded.filterMap id)
+
+def callArguments (inst : Raw) (parameters : List Raw) : Option (List Ref) :=
+  callArgumentsWith (fun _ value => reference value) inst parameters
 
 private def scalarRef (raw : Raw) : Option Scalar.Ref := do
   match ← reference raw with
@@ -359,12 +485,12 @@ private def instruction (table : List Raw) (operand : Raw) : Option Raw := do
   require ((← operand.textAt "kind") == "instruction")
   table[← operand.natAt "index"]?
 
-private def referenceTypeRaw (table : List Raw) (operand : Raw) : Option Raw := do
+def referenceTypeRaw (table : List Raw) (operand : Raw) : Option Raw := do
   let typed ← if (← operand.textAt "kind") == "instruction" then instruction table operand
     else some operand
   typed.get "type"
 
-private def referenceType (table : List Raw) (operand : Raw) : Option Ty := do
+def referenceType (table : List Raw) (operand : Raw) : Option Ty := do
   if (← operand.textAt "kind") == "unit" then return .scalar .unit
   typeOf 17 (← referenceTypeRaw table operand)
 
@@ -437,6 +563,40 @@ private def fieldProjection (table : List Raw) (inst : Raw) : Option FieldProjec
   require (tag == "struct_field_ptr" || tag == "struct_field_ptr_index_" ++ toString index)
   let field ← fields[index]?
   pure ⟨← reference operand, owner, writable, many, ← field.natAt "offset", ← field.get "type"⟩
+
+private def Raw.replace (raw : Raw) (name : String) (value : Raw) : Option Raw := do
+  let .object props := raw | none
+  require (props.countP (·.1 == name) == 1)
+  pure (.object (props.map fun (key, saved) => (key, if key == name then value else saved)))
+
+/-- An ordinary field pointer inherits alignment from its owner and byte
+offset. The model uses the field's natural alignment after checking the
+stronger claimed alignment. This does not erase over-aligned arguments or
+arbitrary casts. -/
+private def normalizeFieldAlignment (table : List Raw) (inst : Raw) : Option Raw := do
+  let result ← inst.get "type"
+  let flags ← result.get "flags"
+  let alignment ← flags.natAt "alignment"
+  let field ← fieldProjection table inst
+  let .aggregate .. := field.owner | none
+  let owner ← field.owner.layout
+  let child ← typeOf 17 field.declared
+  let shape ← child.layout
+  require (!field.many && [1, 2, 4, 8, 16].contains alignment &&
+    shape.alignment ≤ alignment && owner.alignment % alignment == 0 &&
+    field.offset % alignment == 0 && fieldType field.owner field.offset == some child)
+  require (Raw.equal 128 (← result.get "child") field.declared)
+  let normalized ← result.replace "flags" (← flags.replace "alignment" .null)
+  require ((← typeOf 17 normalized) == .pointer field.writable false child)
+  inst.replace "type" normalized
+
+private def normalizeFieldAlignments (table : List Raw) : List Raw :=
+  -- Pointer fields refer to dominating instruction results. Leave an
+  -- unvalidated alignment intact so the ordinary decoder can refuse it.
+  (table.foldl (fun (earlier : Array Raw) inst =>
+    let alignment := inst.get "type" >>= (·.get "flags") >>= (·.natAt "alignment")
+    earlier.push (if alignment.isSome then (normalizeFieldAlignment earlier.toList inst).getD inst
+      else inst)) #[]).toList
 
 private def zeroFieldProjection (table : List Raw) (inst result : Raw) : Option Prim := do
   let field ← fieldProjection table inst
@@ -538,6 +698,11 @@ def primitive (parameters : List Nat) (inst : Raw) (table : List Raw := []) : Op
       "wrap_errunion_payload" | "wrap_errunion_err" => errorOperation table inst (← inst.textAt "tag")
   | "is_null" | "is_non_null" | "optional_payload" | "wrap_optional" =>
     optionalOperation table inst (← inst.textAt "tag")
+  | "is_named_enum_value" =>
+    let operand ← inst.get "operand"
+    let .scalar (.enumeration decl) ← referenceType table operand | none
+    require ((← typeOf 17 (← inst.get "type")) == .scalar .bool)
+    pure (.scalar (.enumInTags (← scalarRef operand) (decl.tags.map Prod.snd)))
   | "struct_field_ptr" | "struct_field_ptr_index_0" | "struct_field_ptr_index_1" |
       "struct_field_ptr_index_2" | "struct_field_ptr_index_3" =>
     let field ← fieldProjection table inst
@@ -554,12 +719,15 @@ def primitive (parameters : List Nat) (inst : Raw) (table : List Raw := []) : Op
   | "add_wrap" => scalarBinary table inst (.arithmetic .add .wrapping)
   | "sub_wrap" => scalarBinary table inst (.arithmetic .sub .wrapping)
   | "mul_wrap" => scalarBinary table inst (.arithmetic .mul .wrapping)
-  | "div_trunc" =>
+  | "div_trunc" | "rem" => do
     let .scalar (.int false width) ← typeOf 17 (← inst.get "type") | none
     let type := Ty.scalar (.int false width)
     require (width > 0 && referenceType table (← inst.get "lhs") == some type &&
       referenceType table (← inst.get "rhs") == some type)
-    scalarBinary table inst .divideUnsigned
+    let operation := if inst.textAt "tag" == some "rem" then
+        Scalar.Prim.remainderUnsigned
+      else Scalar.Prim.divideUnsigned
+    scalarBinary table inst operation
   | "bit_and" => scalarBinary table inst .bitAnd
   | "bit_or" => scalarBinary table inst .bitOr
   | "xor" => scalarBinary table inst .bitXor
@@ -710,6 +878,17 @@ private def switchArms (type : Scalar.Ty) (inst : Raw) :
     decide (allRanges.Pairwise fun left right => left.2 < right.1 ∨ right.2 < left.1))
   pure decoded
 
+private def enumSwitchCovered (decl : Scalar.EnumDecl) (ranges : List (Int × Int)) : Bool :=
+  decl.tags.all (fun (_, tag) => ranges.contains (Int.ofNat tag, Int.ofNat tag))
+
+theorem enum_switch_has_arm (decl : Scalar.EnumDecl) (ranges : List (Int × Int)) (tag : Nat)
+    (coverage : enumSwitchCovered decl ranges = true) (valid : decl.hasTag tag = true) :
+    (Int.ofNat tag, Int.ofNat tag) ∈ ranges := by
+  obtain ⟨⟨label, value⟩, member, same⟩ := List.any_eq_true.mp valid
+  simp only [beq_iff_eq] at same
+  subst value
+  exact List.contains_iff_mem.mp (List.all_eq_true.mp coverage (label, tag) member)
+
 /-- An error arm may use its own structure while all outer continuations
 remain out of scope. Its only exits cross the ordinary return/fault boundary. -/
 private def localDestinations (code : Control.Code Ty P Ref loops) (blocks repeats : List Nat) : Bool :=
@@ -725,8 +904,8 @@ private def localDestinations (code : Control.Code Ty P Ref loops) (blocks repea
 /-- Fuel bounds parsing, not program execution. Each recursive call consumes a
 unit, including sequential operations and nested control. No instruction is
 removed based on the liveness of its result. -/
-def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
-    (table guards : List Raw) : Nat → List Raw → Option (Control.Code Ty P Ref loops)
+def bodyWithReturnSlot (lift : Prim → P) (operation : Raw → Option P) (loops aggregateTry : Bool)
+    (table guards : List Raw) (returnSlot : Option Ty) : Nat → List Raw → Option (Control.Code Ty P Ref loops)
   | 0, _ => none
   | _ + 1, [] => none
   | fuel + 1, rawId :: tail => do
@@ -738,10 +917,37 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
     let code ← match tag with
       | "ret" | "ret_safe" => do
         require tail.isEmpty
-        pure (.ret (← reference (← inst.get "operand")))
+        let operand ← inst.get "operand"
+        if aggregateTry && operand.textAt "kind" == some "emptySlice" then
+          pure (.bind id (← typeOf 17 (← operand.get "type")) (← operation inst) (.ret (.local id)))
+        else pure (.ret (← reference operand))
+      | "ret_ptr" => do
+        let result ← returnSlot
+        require ((← typeOf 17 (← inst.get "type")) == .pointer true false result)
+        pure (.bind id (.pointer true false result) (lift (.alloc result))
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
+      | "ret_load" => do
+        require (tail.isEmpty && (← (← inst.get "type").textAt "kind") == "noreturn")
+        let result ← returnSlot
+        let operand ← inst.get "operand"
+        let slot ← instruction table operand
+        require ((← slot.textAt "tag") == "ret_ptr" &&
+          (← referenceType table operand) == .pointer true false result)
+        pure (.bind id result (lift (.load (← reference operand))) (.ret (.local id)))
       | "unreach" => do
         require (tail.isEmpty && (← (← inst.get "type").textAt "kind") == "noreturn")
         pure (.bind id (.scalar .unit) (lift .unreachable) (.ret (.constant (.scalar .unit))))
+      | "call" | "call_never_inline" | "call_never_tail" =>
+        if (← (← inst.get "type").textAt "kind") == "noreturn" then do
+          -- The operation decoder must have linked an executable no-return
+          -- callee. Reaching the native continuation is itself invalid.
+          let next ← if tail.isEmpty then
+              pure (.bind (table.length + id) (.scalar .unit) (lift .unreachable)
+                (.ret (.constant (.scalar .unit))))
+            else bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail
+          pure (.bind id (.scalar .unit) (← operation inst) next)
+        else pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
       | "br" => do
         require tail.isEmpty
         pure (.jump (← inst.natAt "target") (← reference (← inst.get "operand")))
@@ -751,13 +957,13 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
       | "loop" => do
         require tail.isEmpty
         if enabled : loops = true then
-          pure (.loop enabled id (← bodyWith lift operation loops table guards fuel (← inst.listAt "body")))
+          pure (.loop enabled id (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "body")))
         else none
       | "cond_br" => do
         require tail.isEmpty
         pure (.branch (← reference (← inst.get "condition"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "thenBody"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "elseBody")))
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "thenBody"))
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "elseBody")))
       | "switch_br" => do
         require (tail.isEmpty && (← (← inst.get "type").textAt "kind") == "noreturn")
         let operand ← inst.get "operand"
@@ -766,14 +972,21 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
         let ref ← scalarRef operand
         let arms ← switchArms type inst
         let defaultBody ← inst.listAt "elseBody"
-        let fallback ← if defaultBody.isEmpty then do
-            let .enumeration decl := type | none
-            require ((arms.flatMap Prod.fst).length == decl.tags.length)
+        let covered := match type with
+          | .enumeration decl => enumSwitchCovered decl (arms.flatMap Prod.fst)
+          | _ => false
+        let fallback ←
+          if let some decoded := bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel defaultBody then
+            pure decoded
+          else if covered then
+            -- ReleaseSafe emits an invalid-tag panic here. Every well-typed
+            -- enum value has a checked singleton arm, so this edge can only
+            -- fault if the modeled discriminant contract has already failed.
             pure (.bind id (.scalar .unit) (lift .unreachable) (.ret (.constant (.scalar .unit))))
-          else bodyWith lift operation loops table guards fuel defaultBody
+          else none
         let decoded ← arms.zipIdx.mapM fun ((ranges, body), ordinal) => do
           let register := 3 * table.length + guards.length + id * 256 + ordinal
-          let selected ← bodyWith lift operation loops table guards fuel body
+          let selected ← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel body
           pure (register, ranges, selected)
         pure (decoded.foldr (fun (register, ranges, selected) rest =>
           let condition := match type with
@@ -782,23 +995,28 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
           .bind register (.scalar .bool) (lift (.scalar condition)) (.branch (.local register) selected rest)) fallback)
       | "try" | "try_cold" => do
         let operand ← inst.get "operand"
-        let (child, _) ← errorUnion (← referenceType table operand)
-        require ((← typeOf 17 (← inst.get "type")) == .scalar child)
+        let input ← referenceType table operand
+        let child ← match input with
+          | .errorObject payload _ _ => do
+            require aggregateTry
+            pure payload
+          | _ => do pure (.scalar (← errorUnion input).1)
+        require ((← typeOf 17 (← inst.get "type")) == child)
         let ref ← reference operand
-        let handler ← bodyWith lift operation loops table guards fuel (← inst.listAt "errorBody")
+        let handler ← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "errorBody")
         require (localDestinations handler [] [])
-        let continuation ← bodyWith lift operation loops table guards fuel tail
+        let continuation ← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail
         let condition := 2 * table.length + guards.length + id
         pure (.bind condition (.scalar .bool) (lift (.testError false ref))
           (.branch (.local condition) handler
-            (.bind id (.scalar child) (lift (.unwrapError true ref)) continuation)))
-      | "block" =>
+            (.bind id child (lift (.unwrapError true ref)) continuation)))
+      | "block" | "dbg_inline_block" =>
         pure (.block id (← typeOf 17 (← inst.get "type"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "body"))
-          (← bodyWith lift operation loops table guards fuel tail))
-      | "dbg_stmt" | "dbg_var_val" | "dbg_var_ptr" | "dbg_arg_inline" => do
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "body"))
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
+      | "dbg_stmt" | "dbg_empty_stmt" | "dbg_var_val" | "dbg_var_ptr" | "dbg_arg_inline" => do
         require ((← inst.boolAt "debugOnly") && (← (← inst.get "type").textAt "kind") == "void")
-        bodyWith lift operation loops table guards fuel tail
+        bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail
       | "slice_elem_val" | "ptr_elem_val" =>
         let left ← inst.get "lhs"
         require ((← left.textAt "kind") == "instruction")
@@ -814,26 +1032,30 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
         let pointer := if tag == "slice_elem_val" then Prim.sliceElementPointer else Prim.elementPointer
         pure (.bind temporary (.pointer writable false byte) (lift (← binary inst pointer))
           (.bind id byte (lift (.load (.local temporary)))
-            (← bodyWith lift operation loops table guards fuel tail)))
+            (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail)))
       | "memcpy" | "memmove" => do
         let guard ← copyLengthCheck table inst
         let code := .bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
-          (← bodyWith lift operation loops table guards fuel tail)
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail)
         match guard with
         | none => pure code
         | some check => pure (.bind (2 * table.length + guards.length + id) (.scalar .unit) (lift check) code)
       | "struct_field_ptr" | "struct_field_ptr_index_0" | "struct_field_ptr_index_1" |
           "struct_field_ptr_index_2" | "struct_field_ptr_index_3" => do
         let result ← inst.get "type"
-        let next ← bodyWith lift operation loops table guards fuel tail
+        let next ← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail
         if let some ty := typeOf 17 result then
           pure (.bind id ty (← operation inst) next)
         else
           require (!table.any (Raw.usesInstruction id 128) && !guards.any (Raw.usesInstruction id 128))
           pure (.bind id (.scalar .unit) (lift (← zeroFieldProjection table inst result)) next)
       | _ => pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
-          (← bodyWith lift operation loops table guards fuel tail))
+          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
     prefixGuards lift table.length id guards code
+
+def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
+    (table guards : List Raw) : Nat → List Raw → Option (Control.Code Ty P Ref loops) :=
+  bodyWithReturnSlot lift operation loops false table guards none
 
 def body (loops : Bool) (parameters : List Nat) (table guards : List Raw) :=
   bodyWith id (fun inst => primitive parameters inst table) loops table guards
@@ -856,9 +1078,15 @@ def parameterMapping (raw signature : Raw) (runtimeCount : Nat)
     require ((← spec.textAt "schema") == "oksolc.generic-instance.v1" &&
       (← spec.natAt "sourceNoaliasBits") == 0)
     let owner ← spec.get "owner"
+    let ownerName ← owner.textAt "name"
+    let instanceName ← raw.textAt "name"
+    let anonPrefix := ownerName ++ "__anon_"
+    let anonSuffix := instanceName.toList.drop anonPrefix.length
+    let zig016Instance := instanceName.startsWith anonPrefix && !anonSuffix.isEmpty &&
+      anonSuffix.all Char.isDigit
     require ((← owner.textAt "sourceFile") == (← raw.textAt "sourceFile") &&
       (← owner.textAt "sourceSha256") == (← raw.textAt "sourceSha256") &&
-      (← raw.textAt "name").startsWith ((← owner.textAt "name") ++ "__func_"))
+      (instanceName.startsWith (ownerName ++ "__func_") || zig016Instance))
     let args ← spec.listAt "arguments"
     let bits ← spec.natAt "sourceComptimeBits"
     require ((← spec.natAt "sourceParameterCount") == args.length && args.length ≤ 32 &&
@@ -878,6 +1106,10 @@ def parameterMapping (raw signature : Raw) (runtimeCount : Nat)
         let value ← arg.get "value"
         match ← value.textAt "kind" with
         | "function" => discard <| identityName value
+        | "constant" =>
+          let .object props := value | none
+          let .int false width _ ← scalarLiteral value | none
+          require (props.length == 3 && 0 < width && width ≤ 64)
         | "enumTag" =>
           let some (.constant (.scalar (.enumTag decl _))) := reference value | none
           require (decl.sourceFile == (← owner.textAt "sourceFile") &&
@@ -910,7 +1142,16 @@ def checkCopyCoverage (raw validity : Raw) (table : List Raw) : Option Unit := d
         inst.boolAt "payloadVisited" != some true ||
         (inst.get "copyLengths").isSome)
 
-def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone) : Option Input := do
+inductive Optimization where
+  | releaseFast
+  | releaseSafe
+
+def Optimization.nativeName : Optimization → String
+  | .releaseFast => "ReleaseFast"
+  | .releaseSafe => "ReleaseSafe"
+
+def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone)
+    (optimization : Optimization := .releaseFast) (allowNoReturn : Bool := false) : Option Input := do
   require ((← raw.textAt "schema") == "oksolc.fresh-air.v3" &&
     (← raw.textAt "capturePoint") == "after-sema-before-legalize" &&
     (← raw.textAt "bodyTraversal") == "supported-structured-containers-only" &&
@@ -918,7 +1159,7 @@ def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone) : Option 
   let configuration ← raw.get "configuration"
   require (Target.acceptsMemory (← configuration.textAt "arch") (← configuration.textAt "os")
     (← configuration.natAt "pointerBits") (← configuration.textAt "endianness") &&
-    (← configuration.textAt "optimize") == "ReleaseFast" && (← configuration.boolAt "useLlvm") &&
+    (← configuration.textAt "optimize") == optimization.nativeName && (← configuration.boolAt "useLlvm") &&
     !(← configuration.boolAt "isTest"))
   let signature ← raw.get "signature"
   require (!(← signature.boolAt "varArgs") &&
@@ -929,13 +1170,17 @@ def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone) : Option 
     policy != .directCall || (zeroStorage 17 parameter).isNone
   let parameters ← stored.mapM (fun (parameter, _) => typeOf 17 parameter)
   let mapping := stored.map Prod.snd
-  let returnType ← typeOf 17 (← signature.get "returnType")
+  let result ← signature.get "returnType"
+  let returnType ← if allowNoReturn && result.textAt "kind" == some "noreturn" then
+      pure (.scalar .unit)
+    else typeOf 17 result
   let validity ← raw.get "sourceValidity"
   require ((← validity.textAt "schema") == "oksolc.source-validity.v1" &&
     (← validity.textAt "coverage") == "runtime-slice-results" && !(← validity.boolAt "complete"))
   let guards ← validity.listAt "slices"
-  let table ← raw.listAt "instructions"
-  require (table.length > 0 && table.length ≤ 512)
+  let declared ← raw.listAt "instructions"
+  require (declared.length > 0 && declared.length ≤ 1024)
+  let table := normalizeFieldAlignments declared
   checkCopyCoverage raw validity table
   pure ⟨parameters, parameterTypes, returnType, mapping, guards, table, ← raw.listAt "body"⟩
 

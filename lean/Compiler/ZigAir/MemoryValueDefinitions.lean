@@ -19,16 +19,21 @@ inductive Value where
   | optionalScalar (child : Scalar.Ty) (payload : Option Scalar.Value)
   | pointer (type : Ty) (address : Address)
   | slice (type : Ty) (address : Address) (length : Nat)
+  | errorObject (child : Ty) (allowed : List String) (layout : Layout) (error : Option String)
+      (payload : Option ObjectValue)
   | optionalObject (child : Ty) (layout : Layout) (payload : Option ObjectValue)
+  /-- The discriminator can be initialized before its payload. Only the active
+  payload is represented. It is never exposed through a byte or pointer cast. -/
+  | taggedUnion (identity : String) (layout : TaggedLayout) (alternatives : List (Nat × Field))
+      (tag : Nat) (payload : Option ObjectValue)
   deriving Repr
 
-/-- An evaluated optional payload, not another heap or allocation. Primitive
-fields reuse the existing values and their pointer lifetime identities. Record
-fields must match the complete ordered declaration; missing fields are invalid.
-This register value supplies no byte view into an optional's representation. -/
+/-- An evaluated aggregate payload. Record entries follow the complete ordered
+declaration. An uninitialized entry supplies no storage leaf or pointer identity. -/
 inductive ObjectValue where
   | leaf (value : Value)
   | fields (values : List (Nat × ObjectValue))
+  | uninitialized
   deriving Repr
 end
 
@@ -44,9 +49,32 @@ private def Value.decEq (a b : Value) : Decidable (a = b) :=
   | .optionalScalar a0 a1, .optionalScalar b0 b1 => decidable_of_iff (a0 = b0 ∧ a1 = b1) (by simp)
   | .pointer a0 a1, .pointer b0 b1 => decidable_of_iff (a0 = b0 ∧ a1 = b1) (by simp)
   | .slice a0 a1 a2, .slice b0 b1 b2 => decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2) (by simp)
+  | .errorObject a0 a1 a2 a3 a4, .errorObject b0 b1 b2 b3 b4 =>
+    letI : Decidable (a4 = b4) := optionalDecEq a4 b4
+    decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4) (by simp)
+  | .errorObject .., .scalar .. | .scalar .., .errorObject ..
+  | .errorObject .., .optionalObject .. | .optionalObject .., .errorObject ..
+  | .errorObject .., .optionalScalar .. | .optionalScalar .., .errorObject ..
+  | .errorObject .., .errorValue .. | .errorValue .., .errorObject ..
+  | .errorObject .., .errorScalar .. | .errorScalar .., .errorObject ..
+  | .errorObject .., .pointer .. | .pointer .., .errorObject ..
+  | .errorObject .., .slice .. | .slice .., .errorObject ..
+  | .errorObject .., .taggedUnion .. | .taggedUnion .., .errorObject .. =>
+    isFalse (by intro impossible; cases impossible)
   | .optionalObject a0 a1 a2, .optionalObject b0 b1 b2 =>
     letI : Decidable (a2 = b2) := optionalDecEq a2 b2
     decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2) (by simp)
+  | .taggedUnion a0 a1 a2 a3 a4, .taggedUnion b0 b1 b2 b3 b4 =>
+    letI : Decidable (a4 = b4) := optionalDecEq a4 b4
+    decidable_of_iff (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4) (by simp)
+  | .taggedUnion .., .scalar .. | .scalar .., .taggedUnion ..
+  | .taggedUnion .., .errorValue .. | .errorValue .., .taggedUnion ..
+  | .taggedUnion .., .errorScalar .. | .errorScalar .., .taggedUnion ..
+  | .taggedUnion .., .optionalScalar .. | .optionalScalar .., .taggedUnion ..
+  | .taggedUnion .., .optionalObject .. | .optionalObject .., .taggedUnion ..
+  | .taggedUnion .., .pointer .. | .pointer .., .taggedUnion ..
+  | .taggedUnion .., .slice .. | .slice .., .taggedUnion .. =>
+    isFalse (by intro impossible; cases impossible)
   | .scalar _, .optionalScalar _ _ | .scalar _, .pointer _ _ | .scalar _, .slice _ _ _ | .scalar _, .optionalObject _ _ _
   | .optionalScalar _ _, .scalar _ | .optionalScalar _ _, .pointer _ _ | .optionalScalar _ _, .slice _ _ _
   | .optionalScalar _ _, .optionalObject _ _ _
@@ -76,6 +104,9 @@ private def ObjectValue.decEq (a b : ObjectValue) : Decidable (a = b) :=
     letI : Decidable (a = b) := fieldsDecEq a b
     decidable_of_iff (a = b) (by simp)
   | .leaf _, .fields _ | .fields _, .leaf _ => isFalse (by intro h; cases h)
+  | .uninitialized, .uninitialized => isTrue rfl
+  | .uninitialized, .leaf _ | .leaf _, .uninitialized
+  | .uninitialized, .fields _ | .fields _, .uninitialized => isFalse (by intro h; cases h)
 termination_by structural a
 
 private def optionalDecEq (a b : Option ObjectValue) : Decidable (a = b) :=

@@ -350,6 +350,11 @@ fn parsePointer(ctx: *Context, value: Value, profile: Profile, child: *const Ty)
     try checkLayout(ctx, try ctx.field(value, "pointeeLayout"), try child.layout(ctx));
     const alignment = try ctx.field(flags, "alignment");
     if (alignment != .null) {
+        const natural = try child.layout(ctx);
+        if (std.mem.eql(u8, size, "one") and child.* == .int and
+            (child.int.bits == 16 or child.int.bits == 32 or child.int.bits == 64) and
+            try ctx.nat(alignment, std.math.maxInt(u64)) == natural[1])
+            return result;
         const amount = try ctx.nat(alignment, 4);
         try ctx.require(profile.hasBytes() and (amount == 1 or amount == 2 or amount == 4) and child.isInt(false, 8), "unsupported explicit byte alignment");
         result = try ctx.make(Ty, .{ .aligned = .{ .alignment = amount, .child = result } });
@@ -397,7 +402,7 @@ fn parseEnum(ctx: *Context, value: Value, runtime: bool, depth: usize) Error!*co
     try ctx.require(backing.* == .int and !backing.int.signed and backing.int.bits > 0 and backing.int.bits <= 64 and
         c.flag(value, "nonexhaustive", false), "unsupported enum backing type");
     const bits = backing.int.bits;
-    if (runtime) try ctx.require(bits >= 2 and bits <= 8, "runtime enum requires a byte-sized backing type");
+    if (runtime) try ctx.require(bits >= 1 and bits <= 8, "runtime enum requires a byte-sized backing type");
     const size: u64 = if (bits <= 8) 1 else if (bits <= 16) 2 else if (bits <= 32) 4 else 8;
     try checkLayout(ctx, try ctx.field(value, "layout"), .{ size, size });
     const fields = try ctx.array(try ctx.field(value, "fields"));
@@ -491,7 +496,10 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
         const name = try ctx.str(try ctx.field(identity, "name"));
         const source = try ctx.str(try ctx.field(identity, "sourceFile"));
         const sha = try ctx.str(try ctx.field(identity, "sourceSha256"));
-        try ctx.require(name.len > 0 and source.len > 0 and c.isDigest(sha) and c.oneOf(try ctx.str(try ctx.field(value, "containerLayout")), &.{ "auto", "extern" }), "unsupported aggregate identity or layout");
+        const container = try ctx.str(try ctx.field(value, "containerLayout"));
+        const packed_wrapper = std.mem.eql(u8, container, "packed");
+        try ctx.require(name.len > 0 and source.len > 0 and c.isDigest(sha) and
+            c.oneOf(container, &.{ "auto", "extern", "packed" }), "unsupported aggregate identity or layout");
         const layout = try ctx.field(value, "layout");
         try ctx.fields(layout, "kind bytes alignment");
         const size = try ctx.nat(try ctx.field(layout, "bytes"), std.math.maxInt(u64));
@@ -499,6 +507,7 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
         try ctx.require(c.tag(layout, "kind", "abi") and size > 0 and alignment > 0 and std.math.isPowerOfTwo(alignment) and size % alignment == 0, "unsupported aggregate geometry");
         const raw_fields = try ctx.array(try ctx.field(value, "fields"));
         try ctx.require(raw_fields.len > 0 and raw_fields.len <= 64, "aggregate field count");
+        try ctx.require(!packed_wrapper or raw_fields.len == 1, "packed aggregate requires one full-width integer field");
         const result = try ctx.allocator.alloc(Ty.Field, raw_fields.len);
         var has_storage = false;
         for (raw_fields, 0..) |field, index| {
@@ -518,6 +527,9 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
             }
             const child = try parse(ctx, raw_child, profile, depth + 1);
             const child_layout = try child.layout(ctx);
+            if (packed_wrapper) try ctx.require(child.* == .int and offset == 0 and
+                (child.int.bits == 8 or child.int.bits == 16 or child.int.bits == 32 or child.int.bits == 64) and
+                child_layout[0] == size and child_layout[1] == alignment, "packed field must cover the backing integer");
             try ctx.require(child_layout[0] > 0 and child_layout[0] <= size - offset and offset % child_layout[1] == 0 and alignment % child_layout[1] == 0, "invalid aggregate field geometry");
             for (result[0..index]) |previous| {
                 if (previous.ty != .stored) continue;

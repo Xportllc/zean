@@ -6,6 +6,10 @@ import Compiler.ZigAir.MemoryValueDefinitions
 
 namespace Compiler.ZigAir.Memory
 
+/-- Register-only vector types have no usable memory layout. -/
+def Ty.registerVector (mask : Bool) (lanes : Nat) : Ty :=
+  .record ((if mask then "mask-vector:" else "byte-vector:") ++ toString lanes) ⟨0, 0⟩
+
 def usize : Ty := .scalar (.int false 64)
 
 def Field.type : Field → Ty
@@ -28,9 +32,15 @@ It is not a rule for computing ABI layouts on arbitrary targets. -/
   | .scalar (.int _ 64) => some ⟨8, 8⟩
   | .scalar (.int false 256) => some ⟨32, 16⟩
   | .scalar (.enumeration decl) =>
-    if 2 ≤ decl.width ∧ decl.width ≤ 8 then some ⟨1, 1⟩ else none
+    if decl.width = 32 then some ⟨4, 4⟩
+    else if 1 ≤ decl.width ∧ decl.width ≤ 8 then some ⟨1, 1⟩ else none
   -- Captured ?Instruction, ?usize, ?i64 and ?u256; no general optional ABI rule.
+  | .optionalScalar (.enumeration decl) =>
+    if decl.width = 32 then some ⟨8, 4⟩
+    else if 1 ≤ decl.width ∧ decl.width ≤ 8 then some ⟨2, 1⟩ else none
   | .optionalScalar (.int false 8) => some ⟨2, 1⟩
+  | .optionalScalar (.int false 16) => some ⟨4, 2⟩
+  | .optionalScalar (.int false 32) => some ⟨8, 4⟩
   | .optionalScalar (.int false 64) => some ⟨16, 8⟩
   | .optionalScalar (.int true 64) => some ⟨16, 8⟩
   | .optionalScalar (.int false 256) => some ⟨48, 16⟩
@@ -65,6 +75,27 @@ def optionalLayout (child : Option Layout) (layout : Layout) : Option Layout := 
   if 0 < layout.bytes ∧ 0 < layout.alignment ∧ payload.bytes ≤ layout.bytes ∧
       layout.bytes % layout.alignment = 0 ∧ layout.alignment % payload.alignment = 0 then some layout else none
 
+def TaggedLayout.valid (layout : TaggedLayout) (fields : List (Nat × Option Layout)) : Bool :=
+  decide (0 < layout.abi.alignment ∧ layout.abi.bytes % layout.abi.alignment = 0 ∧
+    layout.tagOffset + 1 ≤ layout.abi.bytes ∧
+    layout.payloadOffset + layout.payloadBytes ≤ layout.abi.bytes ∧
+    (layout.payloadBytes = 0 ∨ layout.tagOffset + 1 ≤ layout.payloadOffset ∨
+      layout.payloadOffset + layout.payloadBytes ≤ layout.tagOffset) ∧
+    1 ≤ layout.tag.width ∧ layout.tag.width ≤ 8 ∧
+    (fields.map Prod.fst).Nodup ∧ (layout.tag.tags.map Prod.snd).Nodup ∧
+    (layout.tag.tags.map Prod.fst).Nodup) &&
+  !fields.isEmpty && fields.length == layout.tag.tags.length &&
+  fields.all (fun (tag, child) => layout.tag.hasTag tag && decide (tag < 2 ^ layout.tag.width) &&
+    match child with
+    | none => false
+    | some child => decide (0 < child.alignment ∧ child.bytes ≤ layout.payloadBytes ∧
+        layout.payloadOffset % child.alignment = 0 ∧ layout.abi.alignment % child.alignment = 0))
+
+def Ty.unionPayload (type : Ty) (tag : Nat) : Option Ty := do
+  let .taggedUnion _ _ fields := type | none
+  let (_, field) ← fields.find? (fun field => field.1 == tag)
+  pure field.type
+
 mutual
 def Ty.layout : Ty → Option Layout
   | .array n child => do
@@ -72,8 +103,15 @@ def Ty.layout : Ty → Option Layout
     some ⟨n * layout.bytes, layout.alignment⟩
   | .record _ layout => if 0 < layout.alignment then some layout else none
   | .aggregate _ layout fields => if checkFields layout (Field.layouts fields) then some layout else none
+  | .taggedUnion _ layout alternatives =>
+    if layout.valid (Field.layouts alternatives) then some layout.abi else none
+  | .errorObject child _ layout => do
+    let payload ← child.layout
+    let alignment := max payload.alignment 2
+    let bytes := (payload.bytes + 2 + alignment - 1) / alignment * alignment
+    if 0 < payload.bytes ∧ layout = ⟨bytes, alignment⟩ then some layout else none
   | .optionalObject child layout => match child with
-    | .slice .. | .aggregate .. => optionalLayout child.layout layout
+    | .slice .. | .aggregate .. | .taggedUnion .. => optionalLayout child.layout layout
     -- Captured nullable, non-allowzero pointer: null occupies the pointer word.
     -- No discriminator/payload byte projection is supplied by this atomic view.
     | .pointer .. => if layout = ⟨8, 8⟩ then some layout else none
@@ -122,14 +160,16 @@ def Value.type : Value → Ty
   | .errorScalar child allowed _ => .errorScalar child allowed
   | .optionalScalar child _ => .optionalScalar child
   | .pointer ty _ | .slice ty _ _ => ty
+  | .errorObject child allowed layout _ _ => .errorObject child allowed layout
   | .optionalObject child layout _ => .optionalObject child layout
+  | .taggedUnion identity layout alternatives _ _ => .taggedUnion identity layout alternatives
 
 mutual
 def Value.valid : Value → Bool
   | .scalar value => value.valid
   | .errorValue kind allowed name => match name with
     | none => kind == .result
-    | some name => allowed.contains name
+    | some name => if kind == .globalTag then allowed.isEmpty && !name.isEmpty else allowed.contains name
   | .errorScalar child allowed result => match result with
     | .inl name => allowed.contains name
     | .inr value => value.hasType child
@@ -138,9 +178,21 @@ def Value.valid : Value → Bool
     | some value => decide (value.type = child) && value.valid
   | .pointer (.pointer ..) _ => true
   | .slice (.slice ..) _ length => decide (length < addressLimit)
+  | .errorObject child allowed layout error payload =>
+    (Ty.errorObject child allowed layout).layout.isSome && (match error, payload with
+      | some name, none => allowed.contains name
+      | none, some value => value.hasType child
+      | _, _ => false)
   | .optionalObject child _ payload => match payload with
     | none => true
     | some value => value.hasType child
+  | .taggedUnion identity layout alternatives tag payload =>
+    let type := Ty.taggedUnion identity layout alternatives
+    match type.unionPayload tag with
+    | none => false
+    | some child => type.layout.isSome && (match payload with
+      | none => true
+      | some value => value.hasType child)
   | _ => false
 termination_by structural value => value
 
@@ -148,13 +200,16 @@ def ObjectValue.hasType : ObjectValue → Ty → Bool
   | .leaf value, type => decide (value.type = type) && value.valid
   | .fields values, .aggregate _ layout fields =>
     Ty.aggregateValid layout fields && objectFieldsTyped values fields
+  | .uninitialized, .aggregate _ layout fields => Ty.aggregateValid layout fields
   | _, _ => false
 termination_by structural value => value
 
 def objectFieldsTyped : List (Nat × ObjectValue) → List (Nat × Field) → Bool
   | [], [] => true
   | (offset, value) :: values, (base, field) :: fields =>
-    decide (offset = base) && value.hasType field.type && objectFieldsTyped values fields
+    decide (offset = base) && (match value with
+      | .uninitialized => true
+      | _ => value.hasType field.type) && objectFieldsTyped values fields
   | _, _ => false
 termination_by structural values => values
 end

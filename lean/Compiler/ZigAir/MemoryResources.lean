@@ -17,6 +17,28 @@ def AllocationRoom (cursor : Nat) (type : Ty) : Prop :=
   ∃ layout, type.layout = some layout ∧ 0 < allocationBase cursor layout ∧
     allocationBase cursor layout + layout.bytes < addressLimit
 
+theorem valid_with_larger_cursor (state : State) (cursor : Nat) (valid : state.valid = true)
+    (larger : state.nextAddress ≤ cursor) (limit : cursor ≤ addressLimit) :
+    ({ state with nextAddress := cursor } : State).valid = true := by
+  simp only [State.valid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at valid ⊢
+  refine ⟨⟨limit, ?_⟩, valid.2⟩
+  intro entry member
+  have old := valid.1.2 entry member
+  refine ⟨old.1, ?_⟩
+  cases shaped : entry.2.type.layout with
+  | none => simp [shaped] at old
+  | some layout =>
+    simp only [shaped, Bool.and_eq_true, decide_eq_true_eq] at old ⊢
+    exact ⟨⟨old.2.1.1, Nat.le_trans old.2.1.2 larger⟩, old.2.2⟩
+
+theorem allocate_at_limit (state : State) (type : Ty) (layout : Layout)
+    (valid : state.valid = true) (shaped : type.layout = some layout)
+    (exhausted : state.nextAddress = addressLimit) :
+    allocate state type = .error .outOfMemory := by
+  have full : state.nextAddress + (layout.alignment - state.nextAddress % layout.alignment) %
+      layout.alignment + layout.bytes ≥ addressLimit := by omega
+  simp [allocate, valid, shaped, full]
+
 theorem allocate_total (state : State) (type : Ty)
     (valid : state.valid = true) (room : AllocationRoom state.nextAddress type) :
     ∃ value after, allocate state type = .ok (value, after) := by

@@ -42,7 +42,8 @@ theorem layout_alignment_positive (type : Ty) (layout : Layout)
       split at shaped <;> simp_all <;> subst layout <;> decide
     | enumeration decl =>
       simp only [Ty.layout, Ty.leafLayout] at shaped
-      split at shaped <;> cases shaped <;> decide
+      repeat' split at shaped
+      all_goals cases shaped <;> decide
     | bool => cases shaped; decide
     | unit => cases shaped; decide
   | optionalScalar child =>
@@ -51,7 +52,22 @@ theorem layout_alignment_positive (type : Ty) (layout : Layout)
       cases signed <;> simp only [Ty.layout, Ty.leafLayout] at shaped
       · split at shaped <;> simp_all <;> subst layout <;> decide
       · split at shaped <;> simp_all <;> subst layout <;> decide
-    | bool | unit | enumeration _ => cases shaped
+    | enumeration decl =>
+      simp only [Ty.layout, Ty.leafLayout] at shaped
+      repeat' split at shaped
+      all_goals cases shaped <;> decide
+    | bool | unit => cases shaped
+  | errorObject child allowed captured =>
+    cases found : child.layout with
+    | none => simp [Ty.layout, found] at shaped
+    | some payload =>
+      simp only [Ty.layout, found, bind, Option.bind] at shaped
+      split at shaped
+      · rename_i geometry
+        cases shaped
+        rw [geometry.2]
+        exact Nat.lt_of_lt_of_le (by decide : 0 < 2) (Nat.le_max_right _ _)
+      · contradiction
   | optionalObject child captured =>
     have checked : ∀ payload, optionalLayout payload captured = some layout → 0 < layout.alignment := by
       intro payload accepted
@@ -80,6 +96,14 @@ theorem layout_alignment_positive (type : Ty) (layout : Layout)
     simp only [Ty.layout] at shaped
     split at shaped
     · cases shaped; assumption
+    · contradiction
+  | taggedUnion _ captured fields =>
+    simp only [Ty.layout] at shaped
+    split at shaped
+    · rename_i geometry
+      cases shaped
+      simp only [TaggedLayout.valid, Bool.and_eq_true, decide_eq_true_eq] at geometry
+      exact geometry.1.1.1.1
     · contradiction
   | aggregate _ captured fields =>
     simp only [Ty.layout] at shaped

@@ -120,6 +120,7 @@ inductive Prim where
   | argument (index : Nat)
   | arithmetic (op : Arithmetic) (mode : Overflow) (left right : Ref)
   | divideUnsigned (left right : Ref)
+  | remainderUnsigned (left right : Ref)
   | extremum (maximum : Bool) (left right : Ref)
   | bitAnd (left right : Ref)
   | bitOr (left right : Ref)
@@ -151,6 +152,12 @@ def Prim.eval (prim : Prim) (args : List Value) (env : Env) : Result := do
     if n = 0 ∨ n ≠ m then .error .malformed
     else if y = 0 then .error .illegalBehavior
     else .ok (.int false n (x.toNat / y.toNat : Nat))
+  | .remainderUnsigned left right =>
+    let .int false n x ← left.eval env | .error .malformed
+    let .int false m y ← right.eval env | .error .malformed
+    if n = 0 ∨ n ≠ m then .error .malformed
+    else if y = 0 then .error .illegalBehavior
+    else .ok (.int false n (x.toNat % y.toNat : Nat))
   | .booleanNot operand =>
     let .bool value ← operand.eval env | .error .malformed
     return .bool (!value)

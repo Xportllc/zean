@@ -1117,7 +1117,7 @@ pub const Decoder = struct {
                     if (eq(u8, tag, "trunc")) try ctx.require(source.ty.int.signed == ty.int.signed and source.ty.int.bits >= ty.int.bits, "invalid truncation");
                     primitive = try self.scalarPrimitive(try ctx.fmt("(.cast .{s} {s} {s})", .{ if (eq(u8, tag, "int_cast")) "unchecked" else if (eq(u8, tag, "int_cast_safe")) "checked" else if (eq(u8, tag, "bit_cast")) "bitcast" else "trunc", try ty.lean(ctx, .scalar), source.text }));
                 }
-            } else if (eq(u8, tag, "block")) {
+            } else if (c.oneOf(tag, &.{ "block", "dbg_inline_block" })) {
                 try ctx.fields(inst, base ++ "body");
                 const nested = try ctx.allocator.dupe(?Label, labels);
                 nested[index] = .{ .block = ty };
@@ -1195,7 +1195,7 @@ pub const Decoder = struct {
                 const operand = try self.reference(try ctx.field(inst, "operand"), env, false);
                 try ctx.require(Ty.same(operand.ty, self.result) and ty.* == .noreturn, "AIR return disagrees with signature");
                 terminal = try ctx.fmt("(.ret {s})", .{operand.text});
-            } else if (c.oneOf(tag, &.{ "dbg_stmt", "dbg_var_val", "dbg_var_ptr", "dbg_arg_inline" })) {
+            } else if (c.oneOf(tag, &.{ "dbg_stmt", "dbg_empty_stmt", "dbg_var_val", "dbg_var_ptr", "dbg_arg_inline" })) {
                 try ctx.fields(inst, base ++ "debugOnly");
                 try ctx.require(ty.* == .unit and c.flag(inst, "debugOnly", true), "invalid debug-only instruction");
             } else return ctx.fail("unsupported AIR operation: {s}", .{tag});

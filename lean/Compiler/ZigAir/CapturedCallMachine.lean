@@ -12,13 +12,13 @@ complete table and still checks every body. -/
 namespace Compiler.ZigAir.CapturedCallMachine
 open Captured Memory MemoryAir MemoryCallMachine
 
-private structure Identity where
+structure Identity where
   name : String
   file : String
   sha256 : String
   deriving BEq
 
-private def readIdentity (raw : Raw) : Option Identity := do
+def readIdentity (raw : Raw) : Option Identity := do
   let name ← raw.textAt "name"
   let file ← raw.textAt "sourceFile"
   let sha ← raw.textAt "sourceSha256"

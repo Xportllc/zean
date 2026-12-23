@@ -73,6 +73,21 @@ theorem steps_iff_fuel (first last : Execution Ty Prim Ref Value Fault State) :
   · rintro ⟨fuel, rfl⟩
     exact advance_steps sem args fuel first
 
+/-- A reached fault ends execution with the exact fault reason and state from
+the faulting step. Extra fuel leaves that outcome unchanged. -/
+theorem run_fault_after_reached_step
+    {entry faulting : Config Ty Prim Ref Value State} {reason : Fault} {after : State}
+    (reached : Steps sem args (.suspended entry) (.suspended faulting))
+    (faulted : step sem args faulting = .finished (.fault reason after)) :
+    ∃ fuel, ∀ extra, run sem args (fuel + extra) entry = .finished (.fault reason after) := by
+  have finalStep : Steps sem args (.suspended faulting) (.finished (.fault reason after)) := by
+    apply Steps.step
+    rw [faulted]
+    exact .refl _
+  have execution := reached.trans sem args finalStep
+  obtain ⟨fuel, done⟩ := (steps_iff_fuel sem args _ _).mp execution
+  exact ⟨fuel, fun extra => finished_stable sem args fuel extra entry _ done⟩
+
 /-- Finite terminating executions have one outcome, regardless of their budgets. -/
 theorem finished_unique (config : Config Ty Prim Ref Value State)
     (left right : Outcome Value Fault State)

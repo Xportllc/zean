@@ -29,6 +29,57 @@ theorem load_root (state : State) (id : Nat) (cell : Allocation) (layout : Layou
   simp only [load, aggregate, ↓reduceIte, shaped, accessed, bind, Except.bind,
     ne_self_iff_false, or_self, valid, Bool.not_true, Bool.false_eq_true]
 
+/-- Rebasing a snapshot preserves the original initialized value at every
+relative offset inside the subobject, including a missing leaf. -/
+theorem subobject_lookup (cells : Cells) (offset bytes query : Nat) (within : query < bytes) :
+    (subobjectCells cells offset bytes).lookup query = cells.lookup (offset + query) := by
+  induction cells with
+  | nil => rfl
+  | cons first rest ih =>
+    rcases first with ⟨key, value⟩
+    by_cases inside : offset ≤ key ∧ key < offset + bytes
+    · have rebased : key - offset = query ↔ key = offset + query := by omega
+      by_cases selected : key = offset + query
+      · subst key
+        simp [subobjectCells, Cells.lookup, within]
+      · simpa [subobjectCells, Cells.lookup, inside, selected, rebased] using ih
+    · have outside : key ≠ offset + query := by omega
+      simpa [subobjectCells, Cells.lookup, inside, outside] using ih
+
+/-- A subobject assignment installs the source leaf at every relative offset,
+including removing the old leaf when the source leaves that offset uninitialized. -/
+theorem replace_subobject_inside (old source : Cells) (offset bytes query : Nat)
+    (within : query < bytes) :
+    (replaceSubobjectCells old source offset bytes).lookup (offset + query) = source.lookup query := by
+  induction source with
+  | nil =>
+    have selected : offset ≤ offset + query ∧ offset + query < offset + bytes := by omega
+    change (old.forget offset bytes).lookup (offset + query) = none
+    rw [Cells.lookup_forget, ite_eq_left selected]
+  | cons first rest ih =>
+    rcases first with ⟨key, value⟩
+    by_cases selected : key = query
+    · subst key
+      simp [replaceSubobjectCells, Cells.lookup]
+    · simpa [replaceSubobjectCells, Cells.lookup, selected] using ih
+
+/-- Replacing a typed subobject does not initialize or overwrite a sibling. -/
+theorem replace_subobject_outside (old inside : Cells) (offset bytes query : Nat)
+    (outside : ¬ (offset ≤ query ∧ query < offset + bytes))
+    (within : ∀ entry ∈ inside, entry.1 < bytes) :
+    (replaceSubobjectCells old inside offset bytes).lookup query = old.lookup query := by
+  have preserved := Cells.lookup_forget old offset bytes query
+  rw [ite_eq_right outside] at preserved
+  rw [← preserved]
+  induction inside with
+  | nil => rfl
+  | cons first rest ih =>
+    have distinct : offset + first.1 ≠ query := by
+      have fits := within first (by simp)
+      omega
+    simpa [replaceSubobjectCells, Cells.lookup, distinct] using
+      ih (fun entry member => within entry (List.mem_cons_of_mem _ member))
+
 theorem scalar_xor (left right : Scalar.Ref) (args : List Scalar.Value) (env : Scalar.Env)
     (a b : BitVec n)
     (first : left.eval env = .ok (.int false n a.toNat))

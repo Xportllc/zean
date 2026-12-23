@@ -5,6 +5,8 @@ const std = @import("std");
 const Inner = extern struct { byte: u8, word: u64 };
 const Record = extern struct { tiny: u8, big: u64, child: Inner, tail: [3]u8, count: usize };
 const Packed = packed struct(u16) { low: u8, high: u8 };
+const Wrapped = packed struct(u32) { raw: u32 };
+const WrappedPair = struct { first: Wrapped, second: Wrapped };
 const Tagged = struct { comptime tag: u8 = 7, value: u64 };
 const Ordinal = enum(u32) { zero, one };
 const Signed = enum(i32) { negative = -7, positive = 11 };
@@ -33,6 +35,19 @@ export fn touch(result: *Record, value: u64) u64 {
 
 export fn packed_read(record: *const Packed) u8 {
     return record.low;
+}
+
+noinline fn unwrap(value: Wrapped) u32 {
+    return value.raw;
+}
+
+noinline fn unwrap_second(pair: *const WrappedPair) u32 {
+    return unwrap(pair.second);
+}
+
+noinline fn replace_second(pair: *WrappedPair, value: Wrapped) u32 {
+    pair.second = value;
+    return unwrap_second(pair);
 }
 
 export fn tagged_read(record: *const Tagged) u64 {
@@ -91,4 +106,12 @@ test "enum backing values and byte views retain native representation" {
     for (expected, 0..) |byte, index| try std.testing.expectEqual(byte, enum_byte(&record, index));
     const positive: Signed = .positive;
     try std.testing.expectEqualSlices(u8, &.{ 11, 0, 0, 0 }, signed_view(&positive));
+}
+
+test "full-width packed subobject is passed through a nested helper" {
+    var pair: WrappedPair = .{ .first = .{ .raw = 123 }, .second = .{ .raw = 456 } };
+    try std.testing.expectEqual(4, @offsetOf(WrappedPair, "second"));
+    try std.testing.expectEqual(4, @sizeOf(Wrapped));
+    try std.testing.expectEqual(789, replace_second(&pair, .{ .raw = 789 }));
+    try std.testing.expectEqual(123, pair.first.raw);
 }
