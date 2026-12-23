@@ -26,4 +26,4 @@ jobs:
       - name: Native Debug regressions
         run: zig build test -Doptimize=debug --maxrss 7516192768 --summary all
       - name: Portable release checks
-        run: zig build check -Doptimize=fast --maxrss 7516192768 --summary all
+        run: zig build check -j1 -Doptimize=fast --maxrss 7516192768 --summary all
