@@ -5,6 +5,7 @@
 import Compiler.ZigAir.StaticRecordTable
 import Compiler.ZigAir.StaticByteSlice
 import Compiler.ZigAir.AggregatePrimitives
+import Compiler.ZigAir.ContextSlot
 import Compiler.ZigAir.AggregateCall
 import Compiler.ZigAir.TaggedUnion
 import Compiler.ZigAir.OptionalRecordAir
@@ -25,6 +26,9 @@ def evalArgument (env : Env) (state : State) : CallArgument → Except Fault Reg
 inductive Prim where
   | local (operation : AggregateCall.Prim)
   | alignedByteArrayArgument (index bytes alignment : Nat)
+  | contextSlotCast (image : Ty) (source : Ref)
+  | contextSlotField (source : Ref) (offset : Nat)
+  | contextSlotLoad (source field : Ref) (offset : Nat)
   | returnSlotAlias (slot : Nat)
   | invoke (target : Nat) (arguments : List Ref)
   | invokeWithConstants (target : Nat) (arguments : List CallArgument)
@@ -41,7 +45,7 @@ inductive Prim where
   | recordInit (type : Ty) (fields : List (Nat × Ref))
   | staticEmptySlice
   | staticElementPointer (table : StaticRecordTable.Table) (index : Ref)
-  | checkedEnum32 (decl : Scalar.EnumDecl) (operand : Ref)
+  | checkedEnum (decl : Scalar.EnumDecl) (operand : Ref)
   | complementU32 (operand : Ref)
   | widenErrorTag (operand : Ref)
   | bytesToU32 (operand : Ref)
@@ -86,6 +90,12 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
       if actual != type || bytes == 0 || ![2, 4, 8, 16].contains alignment then throw .malformed
       let _ ← Memory.access state address ⟨bytes, alignment⟩ false
       pure value, state)
+  | .contextSlotCast image source =>
+    (source.value env >>= ContextSlot.cast state image, state)
+  | .contextSlotField source offset =>
+    ((source.value env >>= (ContextSlot.fieldPointer state · offset)).map Register.value, state)
+  | .contextSlotLoad source field offset =>
+    ((do ContextSlot.load state (← source.value env) (← field.value env) offset), state)
   | .returnSlotAlias slot => ((Ref.local slot).eval env, state)
   | .local (.primitive (.load pointer)) =>
     let result := do
@@ -166,9 +176,9 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
   | .staticElementPointer table index =>
     (do let .scalar (.int false 64 number) ← index.value env | .error .malformed
         (table.elementPointer state number.toNat).map Register.value, state)
-  | .checkedEnum32 decl ref =>
-    (do let .scalar (.int false 32 value) ← ref.value env | .error .malformed
-        if decl.width != 32 then throw .malformed
+  | .checkedEnum decl ref =>
+    (do let .scalar (.int false bits value) ← ref.value env | .error .malformed
+        if bits != decl.width || ![8, 32].contains bits then throw .malformed
         if !decl.hasTag value.toNat then throw (.scalar .safetyPanic)
         pure (.value (.scalar (.enumTag decl value.toNat))), state)
   | .complementU32 ref =>

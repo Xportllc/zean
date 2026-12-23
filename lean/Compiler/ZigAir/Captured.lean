@@ -544,7 +544,7 @@ private def undefinedFill (table : List Raw) (inst : Raw) : Option Prim := do
     (← typeOf 17 (← inst.get "type")) == .scalar .unit)
   pure (.invalidateSlice (← reference destination))
 
-private structure FieldProjection where
+structure FieldProjection where
   reference : Ref
   owner : Ty
   writable : Bool
@@ -552,7 +552,7 @@ private structure FieldProjection where
   offset : Nat
   declared : Raw
 
-private def fieldProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
+def fieldProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
   let operand ← inst.get "operand"
   let source ← instruction table operand
   let rawType ← source.get "type"

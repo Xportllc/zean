@@ -435,6 +435,39 @@ private def refArgument : AggregateCallClosure.CallArgument → Option Aggregate
   | .inl ref => some ref
   | .inr _ => none
 
+private def contextProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
+  let field ← fieldProjection table inst
+  require (!field.writable && !field.many && ContextSlot.isImage field.owner)
+  let child ← typeOf 17 field.declared
+  require (fieldType field.owner field.offset == some child &&
+    (← typeOf 17 (← inst.get "type")) == .pointer false false child)
+  pure field
+
+private def contextOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  if tag == "ptr_cast" then
+    let target ← inst.get "type"
+    let .pointer false false image ← typeOf 17 target | none
+    let operand ← inst.get "operand"
+    let .pointer false false slot ← referenceType input.table operand | none
+    require (ContextSlot.isImage image && ContextSlot.isSlot slot)
+    let source ← referenceTypeRaw input.table operand
+    require ((← (← source.get "child").textAt "containerLayout") == "extern" &&
+      (← (← target.get "child").textAt "containerLayout") == "extern")
+    pure (.contextSlotCast image (reference (← Captured.reference operand)))
+  else if tag == "load" then
+    let operand ← inst.get "operand"
+    let .local fieldId ← Captured.reference operand | none
+    let field ← contextProjection input.table (← input.table[fieldId]?)
+    let .scalar (.int false width) ← typeOf 17 field.declared | none
+    require ([8, 32].contains width &&
+      (← typeOf 17 (← inst.get "type")) == .scalar (.int false width))
+    pure (.contextSlotLoad (reference field.reference) (.local fieldId) field.offset)
+  else
+    require (tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_")
+    let field ← contextProjection input.table inst
+    pure (.contextSlotField (reference field.reference) field.offset)
+
 private def operation (earlier : List (Entry loops)) (input : Input)
     (arrayArgument : Option ArrayArgument) (inst : Raw) :
     Option DecodedPrim := do
@@ -463,6 +496,8 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     if let some refs := arguments.mapM refArgument then
       pure (.aggregate (.invoke target refs))
     else pure (.aggregate (.invokeWithConstants target arguments))
+  else if let some context := contextOperation input inst tag then
+    pure (.aggregate context)
   else if ["get_union_tag", "set_union_tag", "union_init"].contains tag then
     pure (.aggregate (← unionOperation input inst tag))
   else if ["add_with_overflow", "sub_with_overflow", "mul_with_overflow"].contains tag then
@@ -477,9 +512,9 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     let .object props := inst | none
     let operand ← inst.get "operand"
     let .scalar (.enumeration decl) ← typeOf 17 (← inst.get "type") | none
-    require (props.length == 5 && decl.width == 32 &&
-      (← referenceType input.table operand) == .scalar (.int false 32))
-    pure (.aggregate (.checkedEnum32 decl (reference (← Captured.reference operand))))
+    require (props.length == 5 && [8, 32].contains decl.width &&
+      (← referenceType input.table operand) == .scalar (.int false decl.width))
+    pure (.aggregate (.checkedEnum decl (reference (← Captured.reference operand))))
   else if tag == "not" && (inst.get "type" >>= typeOf 17) == some (.scalar (.int false 32)) then
     let .object props := inst | none
     let operand ← inst.get "operand"

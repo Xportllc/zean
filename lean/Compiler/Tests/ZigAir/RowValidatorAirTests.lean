@@ -16,7 +16,7 @@ private def u32 : Ty := .scalar (.int false 32)
 private def value (word : Int) : Value := .scalar (.int false 32 word)
 
 private def convert (word : Int) : Except Fault Register :=
-  ((AggregateCallClosure.Prim.checkedEnum32 eventClass (.constant (.value (value word)))).eval
+  ((AggregateCallClosure.Prim.checkedEnum eventClass (.constant (.value (value word)))).eval
     #[] [] (fun _ => none) {}).1
 
 example : (Ty.scalar (.enumeration eventClass)).layout = some ⟨4, 4⟩ := by decide +kernel
@@ -46,6 +46,29 @@ private def checkAligned (offset : Nat) : Except Fault Register × State :=
 example : checkAligned 4 = (.ok (alignedArgument 4), alignedInput) := by rfl'
 example : checkAligned 1 = (.error .memoryValidity, alignedInput) := by rfl'
 example : checkAligned 8 = (.error .memoryValidity, alignedInput) := by rfl'
+
+private def slotType : Ty :=
+  .aggregate "fixture.Slot" ⟨16, 16⟩ [(0, .object (.array 16 ContextSlot.byte))]
+
+private def imageType : Ty :=
+  .aggregate "fixture.Image" ⟨16, 4⟩
+    [(0, .scalar ContextSlot.word), (4, .scalar (.int false 8)),
+      (5, .object (.array 3 ContextSlot.byte)), (8, .scalar ContextSlot.word), (12, .scalar ContextSlot.word)]
+
+private def loadImageWord (cells : Cells) (base : Nat) : Except Fault Register := do
+  let state : State := ⟨[(0, ⟨base, slotType, cells, false, false⟩)], 1, 48⟩
+  let slot := Value.pointer (.pointer false false slotType) ⟨0, 0⟩
+  let .value image ← ContextSlot.cast state imageType slot | .error .malformed
+  let field ← ContextSlot.fieldPointer state image 8
+  ContextSlot.load state image field 8
+
+private def wordBytes : Cells :=
+  [(8, .scalar (.int false 8 120)), (9, .scalar (.int false 8 86)),
+    (10, .scalar (.int false 8 52)), (11, .scalar (.int false 8 18))]
+
+example : loadImageWord wordBytes 16 = .ok (.value (.scalar (.int false 32 305419896))) := by decide +kernel
+example : loadImageWord [] 16 = .error .uninitialized := by decide +kernel
+example : loadImageWord wordBytes 17 = .error .memoryValidity := by decide +kernel
 
 example : (do let entry ← table.elementPointer (state (table.allocation 16)) 1
               let field ← Memory.fieldPointer (state (table.allocation 16)) entry 0
