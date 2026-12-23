@@ -59,9 +59,12 @@ theorem scalar_punning_rejects : load (saved (some 0)) (.pointer (.pointer false
     .error .unsupported ∧ store before (.pointer (.pointer true false (.scalar (.int false 8))) ⟨0, 0⟩)
     (.scalar (.int false 8 1)) = .error .unsupported := ⟨by rfl', by rfl'⟩
 theorem interior_rejects : load (saved none) (.pointer (.pointer false false byte) ⟨0, 1⟩) = .error .memoryValidity := by rfl'
-theorem unsupported_optional_layouts : (Ty.optionalScalar (.int false 16)).layout = none ∧
-    (Ty.optionalScalar .bool).layout = none ∧ allocate before (.optionalScalar (.int false 16)) = .error .unsupported :=
-  ⟨rfl, rfl, by rfl'⟩
+theorem captured_optional_integer_layouts :
+    (Ty.optionalScalar (.int false 16)).layout = some ⟨4, 2⟩ ∧
+    (Ty.optionalScalar (.int false 32)).layout = some ⟨8, 4⟩ := ⟨rfl, rfl⟩
+theorem unsupported_optional_layouts : (Ty.optionalScalar .bool).layout = none ∧
+    allocate before (.optionalScalar .bool) = .error .unsupported :=
+  ⟨rfl, by rfl'⟩
 theorem dead_alias_rejects : get (erase (saved (some 1)) 0) = .error .unallocated := by rfl'
 
 def array : State := ⟨[(0, ⟨16, .array 2 byte, [], true, false⟩)], 1, 20⟩
@@ -126,8 +129,8 @@ theorem no_payload_projection : fieldType (unsigned 64) 0 = none ∧ fieldType (
   ⟨rfl, rfl, by rfl'⟩
 theorem readonly_and_dead : store (before 64) (pointer 64 false) (unsignedValue 64 none) = .error .readOnly ∧
     get 256 (erase (saved 256 none) 0) = .error .unallocated := ⟨by rfl', by rfl'⟩
-theorem unsupported_widths : (unsigned 32).layout = none ∧ (unsigned 128).layout = none ∧
-    allocate (before 64) (unsigned 128) = .error .unsupported := ⟨rfl, rfl, by rfl'⟩
+theorem unsupported_widths : (unsigned 128).layout = none ∧
+    allocate (before 64) (unsigned 128) = .error .unsupported := ⟨rfl, by rfl'⟩
 
 def array (bits : Nat) : State := ⟨[(0, ⟨32, .array 2 (unsigned bits), [], true, false⟩)], 1, 128⟩
 def slice (bits : Nat) : Value := .slice (.slice true (unsigned bits)) ⟨0, 0⟩ 2
