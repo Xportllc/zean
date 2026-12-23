@@ -29,5 +29,16 @@ jobs:
         run: |
           zig build lean-module -j1 -Dlean-module=Compiler.Tests.ZigAir.RowValidatorAirTests
           zig build lean-module -j1 -Dlean-module=Compiler.ZigAir.StaticByteSliceProofs
+      - name: Build the full Lean library
+        run: |
+          log="$RUNNER_TEMP/zean-lean.log"
+          if zig build lean -j1 --maxrss 7516192768 --summary all >"$log" 2>&1; then
+            tail -n 8 "$log" | cut -c1-300
+          else
+            status=$?
+            tail -n 80 "$log" | cut -c1-600
+            cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+            exit "$status"
+          fi
       - name: Portable release checks
         run: zig build check -j1 -Doptimize=fast --maxrss 7516192768 --summary all
