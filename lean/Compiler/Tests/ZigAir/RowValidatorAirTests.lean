@@ -33,6 +33,20 @@ private def table : StaticRecordTable.Table :=
 
 private def state (allocation : Allocation) : State := ⟨[(0, allocation)], 1, 24⟩
 
+private def alignedArgument (offset : Nat) : Register :=
+  .value (.pointer (.pointer false false (.array 4 StaticByteSlice.byte)) ⟨0, offset⟩)
+
+private def alignedInput : State :=
+  state ⟨16, .array 8 StaticByteSlice.byte, [], false, false⟩
+
+private def checkAligned (offset : Nat) : Except Fault Register × State :=
+  (AggregateCallClosure.Prim.alignedByteArrayArgument 0 4 4).eval
+    #[] [alignedArgument offset] (fun _ => none) alignedInput
+
+example : checkAligned 4 = (.ok (alignedArgument 4), alignedInput) := by decide +kernel
+example : checkAligned 1 = (.error .memoryValidity, alignedInput) := by decide +kernel
+example : checkAligned 8 = (.error .memoryValidity, alignedInput) := by decide +kernel
+
 example : (do let entry ← table.elementPointer (state (table.allocation 16)) 1
               let field ← Memory.fieldPointer (state (table.allocation 16)) entry 0
               Memory.load (state (table.allocation 16)) field) = .ok (value 31) := by

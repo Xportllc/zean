@@ -24,6 +24,7 @@ def evalArgument (env : Env) (state : State) : CallArgument → Except Fault Reg
 
 inductive Prim where
   | local (operation : AggregateCall.Prim)
+  | alignedByteArrayArgument (index bytes alignment : Nat)
   | returnSlotAlias (slot : Nat)
   | invoke (target : Nat) (arguments : List Ref)
   | invokeWithConstants (target : Nat) (arguments : List CallArgument)
@@ -78,6 +79,13 @@ private def runTarget (targets : Array Runner) (target : Nat) (operands : Except
 def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     (env : Env) (state : State) : Except Fault Register × State :=
   match operation with
+  | .alignedByteArrayArgument index bytes alignment =>
+    (do
+      let type := Ty.pointer false false (.array bytes StaticByteSlice.byte)
+      let some value@(.value (.pointer actual address)) := args[index]? | .error .malformed
+      if actual != type || bytes == 0 || ![2, 4, 8, 16].contains alignment then throw .malformed
+      let _ ← Memory.access state address ⟨bytes, alignment⟩ false
+      pure value, state)
   | .returnSlotAlias slot => ((Ref.local slot).eval env, state)
   | .local (.primitive (.load pointer)) =>
     let result := do

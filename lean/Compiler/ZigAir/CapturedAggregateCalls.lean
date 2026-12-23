@@ -47,6 +47,57 @@ private structure Entry (loops : Bool) where
   function : AggregateCallClosure.Function loops
   traps : Bool
 
+private structure ArrayArgument where
+  bytes : Nat
+  alignment : Nat
+
+private def mentionsSpill : Nat → Raw → Bool
+  | 0, _ => true
+  | fuel + 1, .object fields =>
+    ((Raw.object fields).textAt "kind" == some "instruction" &&
+      ((Raw.object fields).natAt "index" == some 1 || (Raw.object fields).natAt "index" == some 3)) ||
+    fields.any (mentionsSpill fuel ∘ Prod.snd)
+  | fuel + 1, .array items => items.any (mentionsSpill fuel)
+  | _ + 1, _ => false
+
+/-- An over-aligned read-only byte-array parameter may be represented by an
+ordinary pointer after an executable alignment and extent check on entry.
+Only the checked parameter and its unused stack spill may carry the erased
+type. In particular, this does not normalize aligned casts or return types. -/
+private def prepareArrayArgument (raw : Raw) (optimization : Optimization) :
+    Option (Input × ArrayArgument) := do
+  let signature ← raw.get "signature"
+  let [parameter] ← signature.listAt "parameters" | none
+  let flags ← parameter.get "flags"
+  let alignment ← flags.natAt "alignment"
+  require ([2, 4, 8, 16].contains alignment)
+  let normalized ← parameter.replace "flags" (← flags.replace "alignment" .null)
+  let .pointer false false (.array bytes (.scalar (.int false 8))) ← typeOf 17 normalized | none
+  require (0 < bytes && bytes ≤ 256)
+  let argument :: spill :: store :: alias :: tail ← raw.listAt "instructions" | none
+  let root ← (← raw.listAt "body").mapM Raw.natural
+  require (root.take 4 == [0, 1, 2, 3] && decide root.Nodup &&
+    argument.textAt "tag" == some "arg" && spill.textAt "tag" == some "alloc" &&
+    store.textAt "tag" == some "store_safe" && alias.textAt "tag" == some "ptr_cast")
+  require (Raw.equal 128 (← argument.get "type") parameter &&
+    (← store.get "lhs" >>= Captured.reference) == .local 1 &&
+    (← store.get "rhs" >>= Captured.reference) == .local 0 &&
+    (← alias.get "operand" >>= Captured.reference) == .local 1)
+  let spillType ← spill.get "type"
+  let aliasType ← alias.get "type"
+  require (Raw.equal 128 (← spillType.get "child") parameter &&
+    Raw.equal 128 (← aliasType.get "child") parameter &&
+    !(tail.any (mentionsSpill 128)))
+  let sig ← signature.replace "parameters" (.array [normalized])
+  let argument ← argument.replace "type" normalized
+  let spill ← spill.replace "type" (← spillType.replace "child" normalized)
+  let alias ← alias.replace "type" (← aliasType.replace "child" normalized)
+  let prepared ← (← raw.replace "signature" sig).replace "instructions"
+    (.array (argument :: spill :: store :: alias :: tail))
+  let input ← prepare prepared .directCall optimization
+  require (input.guards.isEmpty && input.parameters == [.pointer false false (.array bytes StaticByteSlice.byte)])
+  pure (input, ⟨bytes, alignment⟩)
+
 private def trapBody (input : Input) : Option (AggregateCallClosure.Code loops) := do
   require input.guards.isEmpty
   let indices ← input.root.mapM Raw.natural
@@ -384,10 +435,15 @@ private def refArgument : AggregateCallClosure.CallArgument → Option Aggregate
   | .inl ref => some ref
   | .inr _ => none
 
-private def operation (earlier : List (Entry loops)) (input : Input) (inst : Raw) :
+private def operation (earlier : List (Entry loops)) (input : Input)
+    (arrayArgument : Option ArrayArgument) (inst : Raw) :
     Option DecodedPrim := do
   let tag ← inst.textAt "tag"
-  if tag == "ret" || tag == "ret_safe" then
+  if tag == "arg" && inst.natAt "index" == some 0 && arrayArgument.isSome then
+    let shape ← arrayArgument
+    let .argument 0 ← Captured.primitive input.mapping inst input.table | none
+    pure (.aggregate (.alignedByteArrayArgument 0 shape.bytes shape.alignment))
+  else if tag == "ret" || tag == "ret_safe" then
     let operand ← inst.get "operand"
     require (input.returnType == StaticEmptySlice.type &&
       (← (← inst.get "type").textAt "kind") == "noreturn")
@@ -487,7 +543,10 @@ private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optim
     let identity ← readIdentity raw
     require (!earlier.any (·.identity == identity))
     let traps := ((raw.get "signature" >>= (·.get "returnType")) >>= (·.textAt "kind")) == some "noreturn"
-    let input ← prepare raw .directCall optimization traps
+    let (input, arrayArgument) ←
+      if let some input := prepare raw .directCall optimization traps then some (input, none)
+      else if traps then none
+      else (prepareArrayArgument raw optimization).map fun (input, shape) => (input, some shape)
     let slots := input.table.filter fun inst =>
       inst.boolAt "payloadVisited" == some true && inst.textAt "tag" == some "ret_ptr"
     let slot := match input.returnType with
@@ -495,7 +554,7 @@ private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optim
         .optionalObject (.taggedUnion ..) _ | .optionalScalar _ => some input.returnType
       | type => if AggregateAir.aggregateType type then some type else none
     let body ← if traps then trapBody input else do
-      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input)
+      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input arrayArgument)
         loops true input.table input.guards slot 1024 input.root
       if slots.length ≤ 1 then pure (transport [] 0 decoded) else do
         -- All ret_ptr instructions in a call refer to one caller-owned ABI slot.

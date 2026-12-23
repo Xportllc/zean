@@ -564,7 +564,7 @@ private def fieldProjection (table : List Raw) (inst : Raw) : Option FieldProjec
   let field ← fields[index]?
   pure ⟨← reference operand, owner, writable, many, ← field.natAt "offset", ← field.get "type"⟩
 
-private def Raw.replace (raw : Raw) (name : String) (value : Raw) : Option Raw := do
+def Raw.replace (raw : Raw) (name : String) (value : Raw) : Option Raw := do
   let .object props := raw | none
   require (props.countP (·.1 == name) == 1)
   pure (.object (props.map fun (key, saved) => (key, if key == name then value else saved)))
