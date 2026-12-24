@@ -195,6 +195,11 @@ example : linkedPointee [externType 8 "fixture.Slot"] = none := by rfl'
 example : linkedPointee [externType 7 "fixture.Slot", externType 7 "fixture.Other"] = none := by
   rfl'
 
+example : ((do
+    let [pointer] ← CapturedAggregateCalls.resolveExternPointees
+      [deferredPointer] [externType 7 "fixture.Slot"] | none
+    Captured.typeOf 17 pointer).isSome) = true := by rfl'
+
 private def frameSlot : Ty :=
   .aggregate "fixture.FrameSlot" ⟨128, 16⟩ [(0, .object (.array 128 ContextSlot.byte))]
 

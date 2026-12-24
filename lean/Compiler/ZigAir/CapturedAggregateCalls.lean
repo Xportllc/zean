@@ -684,10 +684,12 @@ private def linkExternLayouts (layouts : ExternLayouts) : Nat → Raw → Option
   | _ + 1, raw => some raw
 
 /-- Resolve deferred extern pointees using type indices from one compiler
-invocation. A missing, conflicting or unsupported declaration does not link.
-The usual pointer and instruction checks still run on the linked records. -/
-def resolveExternPointees (records : List Raw) : Option (List Raw) := do
-  let layouts := records.foldl (fun layouts raw => collectExternLayouts 128 raw layouts) []
+invocation. Additional types from that invocation can witness layouts absent
+from the call closure. A witness supplies no instructions or callable code.
+Missing, conflicting or unsupported layouts fail to link. -/
+def resolveExternPointees (records : List Raw) (typeWitnesses : List Raw := []) : Option (List Raw) := do
+  let layouts := (typeWitnesses ++ records).foldl
+    (fun layouts raw => collectExternLayouts 128 raw layouts) []
   records.mapM (linkExternLayouts layouts 128)
 
 private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization) :
