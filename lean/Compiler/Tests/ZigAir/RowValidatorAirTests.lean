@@ -9,6 +9,26 @@ import Compiler.ZigAir.ResultDecision
 namespace Compiler.Tests.ZigAir.RowValidatorAirTests
 open Compiler.ZigAir Memory AggregateAir
 
+private def terminalBlockFixture (target : Nat) (trailing : Bool) : List Captured.Raw :=
+  let unit := Captured.Raw.object [("kind", .string "unit")]
+  let node (index : Nat) (tag type : String) (props : List (String × Captured.Raw)) :=
+    Captured.Raw.object ([("index", .number index), ("tag", .string tag),
+      ("type", .object [("kind", .string type)]), ("payloadVisited", .boolean true)] ++ props)
+  [node 0 "block" "void" [("body", .array (if trailing then [.number 1, .number 2] else [.number 1]))],
+    node 1 "block" "noreturn" [("body", .array [.number 2])],
+    node 2 "br" "noreturn" [("target", .number target), ("operand", unit)],
+    node 3 "ret_safe" "noreturn" [("operand", unit)]]
+
+private def terminalBody (target : Nat) (trailing : Bool) :=
+  Captured.body false [] (terminalBlockFixture target trailing) [] 16 [.number 0, .number 3]
+
+example : terminalBody 0 false =
+    some (.block 0 (.scalar .unit) (.jump 0 (.constant (.scalar .unit)))
+      (.ret (.constant (.scalar .unit)))) := by rfl'
+
+example : (terminalBody 1 false).isNone = true := by rfl'
+example : (terminalBody 0 true).isNone = true := by rfl'
+
 private def eventClass : Scalar.EnumDecl :=
   ⟨"fixture.EventClass", "fixture.zig", "fixture", 32, [("first", 1), ("last", 4294967295)]⟩
 

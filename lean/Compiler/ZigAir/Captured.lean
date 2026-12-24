@@ -1011,9 +1011,20 @@ def bodyWithReturnSlot (lift : Prim → P) (operation : Raw → Option P) (loops
           (.branch (.local condition) handler
             (.bind id child (lift (.unwrapError true ref)) continuation)))
       | "block" | "dbg_inline_block" =>
-        pure (.block id (← typeOf 17 (← inst.get "type"))
-          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel (← inst.listAt "body"))
-          (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
+        let type ← inst.get "type"
+        let contents ← inst.listAt "body"
+        if type.textAt "kind" == some "noreturn" then
+          -- A terminal container introduces no value or jump destination.
+          -- Its body runs in place and can still exit an enclosing block.
+          require (tag == "block" && tail.isEmpty &&
+            !table.any (fun item => item.usesInstruction id 128 ||
+              (item.textAt "tag" == some "br" && item.natAt "target" == some id)) &&
+            !guards.any (Raw.usesInstruction id 128))
+          bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel contents
+        else
+          pure (.block id (← typeOf 17 type)
+            (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel contents)
+            (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail))
       | "dbg_stmt" | "dbg_empty_stmt" | "dbg_var_val" | "dbg_var_ptr" | "dbg_arg_inline" => do
         require ((← inst.boolAt "debugOnly") && (← (← inst.get "type").textAt "kind") == "void")
         bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail
