@@ -4,12 +4,13 @@
 -/
 import Compiler.ZigAir.OptionalRecordAir
 import Compiler.ZigAir.StaticEmptySlice
+import Compiler.ZigAir.MemoryByteSlice
 
 namespace Compiler.ZigAir.AggregatePrimitives
 open Memory AggregateAir
 
 def byteArrayCells (bytes : List UInt8) : Cells :=
-  bytes.zipIdx.map fun (byte, offset) => (offset, .scalar (.int false 8 byte.toNat))
+  ByteSlice.cellsFrom (bytes.map UInt8.toBitVec) 0
 
 /-- An AIR store of a fully initialized byte array replaces one declared
 subobject atomically. The byte count comes from the typed literal and must
