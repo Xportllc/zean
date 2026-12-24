@@ -534,10 +534,10 @@ private def frameReadOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   if tag == "ptr_cast" then
     let target ← inst.get "type"
-    let .pointer false false frame ← typeOf 17 target | none
+    let .pointer writable false frame ← typeOf 17 target | none
     let operand ← inst.get "operand"
-    let .pointer false false slot ← referenceType input.table operand | none
-    require (FrameSlotRead.isFrame frame && FrameSlotRead.isSlot slot)
+    let .pointer sourceWritable false slot ← referenceType input.table operand | none
+    require (sourceWritable == writable && FrameSlotRead.isFrame frame && FrameSlotRead.isSlot slot)
     let source ← referenceTypeRaw input.table operand
     require ((← (← source.get "child").textAt "containerLayout") == "extern" &&
       (← (← target.get "child").textAt "containerLayout") == "extern")

@@ -141,7 +141,10 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
       match target with
       | .objectPayloadPointer owner selected offset =>
         AggregatePrimitives.storePayload state owner selected offset payload
-      | _ => TaggedUnion.store state target payload
+      | _ =>
+        match TaggedUnion.store state target payload with
+        | .error .unsupported => FrameSlotRead.store state target payload
+        | result => result
     match result with
     | .ok after => (.ok (.value (.scalar .unit)), after)
     | .error fault => (.error fault, state)

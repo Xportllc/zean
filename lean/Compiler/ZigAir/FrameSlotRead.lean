@@ -25,14 +25,14 @@ def isFrame : Ty → Bool
         (28, .object (.array 100 byte))]
   | _ => false
 
-/-- The readonly overlay keeps the slot's address and requires the complete
-aligned backing, even when only one field will be read. -/
+/-- The frame overlay preserves the slot's permission and requires the
+complete aligned backing. -/
 def cast (state : State) (frame : Ty) (source : Value) : Except Fault Value := do
-  let .pointer (.pointer false false slot) address := source | .error .malformed
+  let .pointer (.pointer writable false slot) address := source | .error .malformed
   if !isSlot slot || !isFrame frame then throw .unsupported
-  let backing ← access state address ⟨128, 16⟩ false
+  let backing ← access state address ⟨128, 16⟩ writable
   if !acceptsView backing.type address.offset slot then throw .unsupported
-  pure (.pointer (.pointer false false frame) address)
+  pure (.pointer (.pointer writable false frame) address)
 
 def fieldPointer (state : State) (source : Value) (offset : Nat) : Except Fault Value := do
   match Memory.fieldPointer state source offset with
@@ -89,5 +89,38 @@ def snapshot (state : State) (source : Value) : Except Fault Register := do
     if !leaves.valid frame then throw .malformed
     pure (.aggregate frame leaves)
   | result => result
+
+/-- The whole-frame store is one AIR operation. Validate the typed source and
+complete slot before replacing the destination bytes. -/
+def store (state : State) (destination : Register) (value : Register) : Except Fault State := do
+  let .value (.pointer (.pointer true false frame@(.aggregate _ _ fields)) address) :=
+    destination | .error .unsupported
+  let .aggregate source cells := value | .error .unsupported
+  if !isFrame frame || source != frame then throw .unsupported
+  if !cells.valid frame then throw .malformed
+  let backing ← access state address ⟨128, 16⟩ true
+  let slot := match backing.type with
+    | .array _ element => element
+    | other => other
+  if !isSlot slot || !acceptsView backing.type address.offset slot then throw .unsupported
+  let bytes ← fields.flatMapM fun (offset, field) =>
+    match field.type with
+    | .scalar scalar => do
+      let some (.scalar value) := cells.lookup offset | .error .uninitialized
+      match scalar, value with
+      | .int false width, .int false _ number => pure (ContextSlot.littleEndian width number.toNat)
+      | .enumeration _, .enumTag _ tag => pure [BitVec.ofNat 8 tag]
+      | _, _ => .error .malformed
+    | .array 100 child => do
+      if child != byte then throw .unsupported
+      (List.range 100).mapM fun lane => do
+        let some (.scalar (.int false 8 number)) := cells.lookup (offset + lane)
+          | .error .uninitialized
+        pure (BitVec.ofNat 8 number.toNat)
+    | _ => .error .unsupported
+  if bytes.length != 128 then throw .malformed
+  let updated := replaceSubobjectCells backing.cells (ByteSlice.cellsFrom bytes 0) address.offset 128
+  if !updated.valid backing.type then throw .malformed
+  pure { state with heap := state.heap.replace address.allocation { backing with cells := updated } }
 
 end Compiler.ZigAir.FrameSlotRead

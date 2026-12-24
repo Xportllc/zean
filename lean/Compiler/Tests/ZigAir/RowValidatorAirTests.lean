@@ -282,6 +282,25 @@ example : readFrame ⟨20, frameSlot, wordBytes, false, false⟩ 8 = .error .mem
 private def initializedTail : List UInt8 :=
   (List.range 100).map fun i => UInt8.ofNat (i + 1)
 
+private def copyFrameSlot : Except Fault (Register × Option Value) := do
+  let header : Cells := [(0, .scalar (.enumTag frameTag 1)), (1, .scalar (.enumTag frameTag 1)),
+    (2, .scalar (.int false 8 0)), (3, .scalar (.int false 8 0))]
+  let words := [4,8,12,16,20,24].map fun offset => (offset, value (305419888 + offset))
+  let tail := initializedTail.zipIdx.map fun (byte, index) =>
+    (index + 28, Value.scalar (.int false 8 byte.toNat))
+  let memory : State := ⟨[(0, ⟨16, .array 2 frameSlot, [(128, .scalar (.int false 8 42))],
+    true, false⟩)], 1, 272⟩
+  let pointer ← FrameSlotRead.cast memory frameType (.pointer (.pointer true false frameSlot) ⟨0,0⟩)
+  let stored ← FrameSlotRead.store memory (.value pointer) (.aggregate frameType (header ++ words ++ tail))
+  let selected ← FrameSlotRead.cast stored frameType (.pointer (.pointer false false frameSlot) ⟨0,0⟩)
+  let field ← FrameSlotRead.fieldPointer stored selected 8
+  let leaf ← FrameSlotRead.load stored selected field 8
+  pure (leaf, (stored.heap.lookup 0).bind (fun allocation => allocation.cells.lookup 128))
+
+example : copyFrameSlot = .ok
+    (.value (.scalar (.int false 32 305419896)), some (.scalar (.int false 8 42))) := by
+  decide +kernel
+
 private def initializedFrames : State :=
   ⟨[(0, ⟨16, .array 2 frameType, [(24, value 19), (130, .scalar (.int false 8 25))],
     true, false⟩)], 1, 272⟩
