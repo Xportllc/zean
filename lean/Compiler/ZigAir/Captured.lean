@@ -54,7 +54,7 @@ def Raw.equal : Nat → Raw → Raw → Bool
       leftKey == rightKey && leftValue.equal fuel rightValue)
   | _, _, _ => false
 
-private def Raw.usesInstruction (index : Nat) : Nat → Raw → Bool
+def Raw.usesInstruction (index : Nat) : Nat → Raw → Bool
   | 0, _ => true
   | fuel + 1, .array values => values.any (Raw.usesInstruction index fuel)
   | fuel + 1, raw@(.object properties) =>

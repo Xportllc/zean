@@ -574,11 +574,63 @@ private def frameReadOperation (input : Input) (inst : Raw) (tag : String) :
     let field ← frameReadProjection input.table inst
     pure (.frameSlotReadField (reference field.reference) field.offset)
 
+/-- Forward a payload pointer through the private stack slot used by the
+capture. The sequence lives in one branch, has no intervening operations
+apart from the read-only cast, and neither stack pointer can escape. The
+allocation and cast still run and the reload retains the tagged owner. -/
+private def payloadPointerSpill (input : Input) (store : Raw) :
+    Option (Nat × Nat × AggregateAir.Ref) := do
+  require (store.textAt "tag" == some "store_safe" && store.boolAt "payloadVisited" == some true)
+  let .local source ← Captured.reference (← store.get "rhs") | none
+  let src ← input.table[source]?
+  require (src.textAt "tag" == some "optional_payload_ptr")
+  let .local slot ← Captured.reference (← store.get "lhs") | none
+  let alloc ← input.table[slot]?
+  require (alloc.textAt "tag" == some "alloc" && alloc.textAt "allocationKind" == some "stack")
+  let storeId ← store.natAt "index"
+  let castId := storeId + 1
+  let cast ← input.table[castId]?
+  require (cast.textAt "tag" == some "ptr_cast")
+  let .local castSlot ← Captured.reference (← cast.get "operand") | none
+  require (castSlot == slot)
+  let load ← input.table.find? fun inst => inst.textAt "tag" == some "load" &&
+    (inst.get "operand" >>= Captured.reference) == some (.local castId)
+  let loadId ← load.natAt "index"
+  let pointer@(.pointer true false (.aggregate ..)) ← typeOf 17 (← src.get "type") | none
+  require ((← typeOf 17 (← alloc.get "type")) == .pointer true false pointer &&
+    (← typeOf 17 (← cast.get "type")) == .pointer false false pointer &&
+    (← typeOf 17 (← store.get "type")) == .scalar .unit &&
+    (← typeOf 17 (← load.get "type")) == pointer)
+  let debug (inst : Raw) := inst.boolAt "debugOnly" == some true &&
+    (inst.textAt "tag").any (fun tag =>
+      ["dbg_stmt", "dbg_empty_stmt", "dbg_var_val", "dbg_var_ptr", "dbg_arg_inline"].contains tag)
+  let pattern := [source, slot, storeId, castId, loadId]
+  let consecutive (items : List Raw) :=
+    let ids := items.filterMap fun raw => do
+      let id ← raw.natural
+      let node ← input.table[id]?
+      if debug node then none else some id
+    (ids.dropWhile (· != source)).take pattern.length == pattern
+  require (input.table.any fun inst =>
+    inst.textAt "tag" == some "cond_br" &&
+      (inst.listAt "thenBody").any consecutive)
+  for (ref, users) in [(slot, [storeId, castId]), (castId, [loadId])] do
+    require (!(input.guards.any (·.usesInstruction ref 128)) &&
+      !(input.table.any fun inst => !debug inst && inst.usesInstruction ref 128 &&
+        !(inst.natAt "index").any users.contains))
+  pure (storeId, loadId, .local source)
+
 private def operation (earlier : List (Entry loops)) (input : Input)
+    (spills : List (Nat × Nat × AggregateAir.Ref))
     (arrayArgument : Option ArrayArgument) (inst : Raw) :
     Option DecodedPrim := do
   let tag ← inst.textAt "tag"
-  if tag == "arg" && inst.natAt "index" == some 0 && arrayArgument.isSome then
+  let index ← inst.natAt "index"
+  if spills.any (·.1 == index) then
+    pure (.aggregate (.local (.primitive (.copy (.constant (.value (.scalar .unit)))))))
+  else if let some (_, _, payload) := spills.find? (·.2.1 == index) then
+    pure (.aggregate (.local (.primitive (.copy payload))))
+  else if tag == "arg" && index == 0 && arrayArgument.isSome then
     let shape ← arrayArgument
     let .argument 0 ← Captured.primitive input.mapping inst input.table | none
     pure (.aggregate (.alignedByteArrayArgument 0 shape.bytes shape.alignment))
@@ -793,7 +845,8 @@ private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optim
         .optionalObject (.taggedUnion ..) _ | .optionalScalar _ => some input.returnType
       | type => if AggregateAir.aggregateType type then some type else none
     let body ← if traps then trapBody input else do
-      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input arrayArgument)
+      let spills := input.table.filterMap (payloadPointerSpill input)
+      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input spills arrayArgument)
         loops true input.table input.guards slot 1024 input.root
       if slots.length ≤ 1 then pure (transport [] 0 decoded) else do
         -- All ret_ptr instructions in a call refer to one caller-owned ABI slot.
