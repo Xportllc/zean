@@ -4,7 +4,6 @@
 -/
 import Compiler.ZigAir.AggregateCallClosure
 import Compiler.ZigAir.CapturedCallMachine
-import Std.Data.HashMap
 
 /-! Decode a finite, acyclic closure of captured aggregate helpers. This
 reuses the captured control decoder, keeps its source guard instructions,
@@ -637,7 +636,10 @@ private def operation (earlier : List (Entry loops)) (input : Input)
       match child with | .array .. | .record .. => none | _ => pure ()
     pure (.memory (← Captured.primitive input.mapping inst input.table))
 
-private abbrev ExternLayouts := Std.HashMap Nat (Option Raw)
+private abbrev ExternLayouts := List (Nat × Option Raw)
+
+private def externLayout (layouts : ExternLayouts) (key : Nat) : Option (Option Raw) :=
+  (layouts.find? (·.1 == key)).map Prod.snd
 
 private def collectExternLayouts : Nat → Raw → ExternLayouts → ExternLayouts
   | 0, _, layouts => layouts
@@ -648,10 +650,12 @@ private def collectExternLayouts : Nat → Raw → ExternLayouts → ExternLayou
       if raw.textAt "kind" != some "struct" || raw.textAt "containerLayout" != some "extern" then
         return layouts
       let some key := raw.natAt "captureExternType" | return layouts
-      let entry := match layouts[key]? with
-        | none => some raw
-        | some prior => prior.filter (fun candidate => raw.equal 128 candidate)
-      return layouts.insert key entry
+      match externLayout layouts key with
+      | none => return (key, some raw) :: layouts
+      | some (some prior) =>
+        if raw.equal 128 prior then return layouts
+        else return layouts.map fun pair => if pair.1 == key then (key, none) else pair
+      | some none => return layouts
     properties.foldl (fun layouts (_, value) => collectExternLayouts fuel value layouts) layouts
   | _ + 1, _, layouts => layouts
 
@@ -666,7 +670,7 @@ private def linkExternLayouts (layouts : ExternLayouts) : Nat → Raw → Option
       let marker@(.object fields) ← raw.get "child" | none
       require (fields.length == 2)
       let key ← marker.natAt "captureExternType"
-      let declaration ← (← layouts[key]?)
+      let declaration ← (← externLayout layouts key)
       let .aggregate .. ← typeOf 17 declaration | none
       let abi ← declaration.get "layout"
       let earlier ← raw.get "pointeeLayout"
@@ -683,7 +687,7 @@ private def linkExternLayouts (layouts : ExternLayouts) : Nat → Raw → Option
 invocation. A missing, conflicting or unsupported declaration does not link.
 The usual pointer and instruction checks still run on the linked records. -/
 def resolveExternPointees (records : List Raw) : Option (List Raw) := do
-  let layouts := records.foldl (fun layouts raw => collectExternLayouts 128 raw layouts) {}
+  let layouts := records.foldl (fun layouts raw => collectExternLayouts 128 raw layouts) []
   records.mapM (linkExternLayouts layouts 128)
 
 private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization) :
