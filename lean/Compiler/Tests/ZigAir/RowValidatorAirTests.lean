@@ -228,4 +228,31 @@ example : readFrame ⟨16, frameSlot, [(0, .scalar (.int false 8 2))], false, fa
     .error .memoryValidity := by rfl'
 example : readFrame ⟨20, frameSlot, wordBytes, false, false⟩ 8 = .error .memoryValidity := by rfl'
 
+private def initializedTail : List UInt8 :=
+  (List.range 100).map fun i => UInt8.ofNat (i + 1)
+
+private def initializedFrames : State :=
+  ⟨[(0, ⟨16, .array 2 frameType, [(24, value 19), (130, .scalar (.int false 8 25))],
+    true, false⟩)], 1, 272⟩
+
+private def tailPointer (writable : Bool) (length : Nat) (offset : Nat := 28) : Value :=
+  .pointer (.pointer writable false (.array length ContextSlot.byte)) ⟨0, offset⟩
+
+example : (do
+    let after ← AggregatePrimitives.storeByteArray initializedFrames (tailPointer true 100) initializedTail
+    let actual ← ByteRange.read after ⟨0, 28⟩ 100
+    let some allocation := after.heap.lookup 0 | .error .unallocated
+    pure (actual.map BitVec.toNat, allocation.cells.lookup 24, allocation.cells.lookup 130)) =
+    .ok ((List.range 100).map (· + 1), some (value 19), some (.scalar (.int false 8 25))) := by
+  decide +kernel
+
+example : AggregatePrimitives.storeByteArray initializedFrames (tailPointer true 99) initializedTail =
+    .error .malformed := by rfl'
+
+example : AggregatePrimitives.storeByteArray initializedFrames (tailPointer false 100) initializedTail =
+    .error .readOnly := by rfl'
+
+example : AggregatePrimitives.storeByteArray initializedFrames (tailPointer true 100 29) initializedTail =
+    .error .unsupported := by rfl'
+
 end Compiler.Tests.ZigAir.RowValidatorAirTests

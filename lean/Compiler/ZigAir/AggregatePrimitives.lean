@@ -8,6 +8,23 @@ import Compiler.ZigAir.StaticEmptySlice
 namespace Compiler.ZigAir.AggregatePrimitives
 open Memory AggregateAir
 
+def byteArrayCells (bytes : List UInt8) : Cells :=
+  bytes.zipIdx.map fun (byte, offset) => (offset, .scalar (.int false 8 byte.toNat))
+
+/-- An AIR store of a fully initialized byte array replaces one declared
+subobject atomically. The byte count comes from the typed literal and must
+match the destination exactly. -/
+def storeByteArray (state : State) (pointer : Value) (bytes : List UInt8) : Except Fault State := do
+  let .pointer (.pointer writable false (.array length (.scalar (.int false 8)))) address := pointer
+    | .error .malformed
+  if !writable then throw .readOnly
+  if length != bytes.length || length == 0 || length > 256 then throw .malformed
+  let allocation ← access state address ⟨length, 1⟩ true
+  if !acceptsView allocation.type address.offset (.array length ByteRange.byte) then throw .unsupported
+  let cells := replaceSubobjectCells allocation.cells (byteArrayCells bytes) address.offset length
+  if !cells.valid allocation.type then throw .malformed
+  pure { state with heap := state.heap.replace address.allocation { allocation with cells } }
+
 def checkedArithmetic (op : Scalar.Arithmetic) (signed : Bool) (width : Nat)
     (left right : Int) : Int × Bool :=
   let number := op.eval left right

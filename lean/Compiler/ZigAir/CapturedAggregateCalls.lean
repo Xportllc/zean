@@ -443,6 +443,18 @@ private def contextProjection (table : List Raw) (inst : Raw) : Option FieldProj
     (← typeOf 17 (← inst.get "type")) == .pointer field.writable false child)
   pure field
 
+def byteArrayLiteral (raw : Raw) (expected : Ty) : Option (List UInt8) := do
+  let .object props := raw | none
+  let .array length (.scalar (.int false 8)) := expected | none
+  require (props.length == 3 && raw.textAt "kind" == some "byteArrayConstant" &&
+    (← typeOf 17 (← raw.get "type")) == expected && 0 < length && length ≤ 256)
+  let values ← raw.listAt "bytes"
+  require (values.length == length)
+  values.mapM fun value => do
+    let byte ← value.natural
+    require (byte < 256)
+    pure (UInt8.ofNat byte)
+
 private def contextOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   if tag == "ptr_cast" then
@@ -475,15 +487,8 @@ private def contextOperation (input : Input) (inst : Raw) (tag : String) :
         require ([8, 32].contains bits)
         pure (.inl (reference (← Captured.reference source)))
       | .array 3 byte => do
-        let .object props := source | none
-        require (byte == ContextSlot.byte && props.length == 3 &&
-          source.textAt "kind" == some "byteArrayConstant")
-        let values ← source.listAt "bytes"
-        require (values.length == 3)
-        pure (.inr (← values.mapM fun value => do
-          let byte ← value.natural
-          require (byte < 256)
-          pure (UInt8.ofNat byte)))
+        require (byte == ContextSlot.byte)
+        pure (.inr (← byteArrayLiteral source type))
       | _ => none
     pure (.contextSlotStore (reference field.reference) (.local fieldId) field.offset operand)
   else
@@ -554,6 +559,14 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     pure (.aggregate context)
   else if let some frame := frameReadOperation input inst tag then
     pure (.aggregate frame)
+  else if (tag == "store" || tag == "store_safe") &&
+      (inst.get "rhs" >>= (·.textAt "kind")) == some "byteArrayConstant" then
+    let .object properties := inst | none
+    let destination ← inst.get "lhs"
+    let .pointer true false type ← referenceType input.table destination | none
+    require (properties.length == 6 && (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+    let bytes ← byteArrayLiteral (← inst.get "rhs") type
+    pure (.aggregate (.storeByteArrayLiteral (reference (← Captured.reference destination)) bytes))
   else if ["get_union_tag", "set_union_tag", "union_init"].contains tag then
     pure (.aggregate (← unionOperation input inst tag))
   else if ["add_with_overflow", "sub_with_overflow", "mul_with_overflow"].contains tag then

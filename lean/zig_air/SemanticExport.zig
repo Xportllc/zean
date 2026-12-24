@@ -493,7 +493,7 @@ fn writeByteValues(w: *Writer, bytes: []const u8) Writer.Error!void {
 }
 
 fn writeByteArrayConstant(w: *Writer, value: Value, ty: Type, zcu: *Zcu, remaining: *usize) Writer.Error!bool {
-    var buffer: [64]u8 = undefined;
+    var buffer: [256]u8 = undefined;
     const bytes = staticByteArray(value, ty, zcu, &buffer) orelse return false;
     if (bytes.len > remaining.*) return false;
     remaining.* -= bytes.len;
