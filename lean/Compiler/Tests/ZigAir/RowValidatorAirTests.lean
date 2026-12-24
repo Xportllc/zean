@@ -54,7 +54,7 @@ private def table : StaticRecordTable.Table :=
 private def state (allocation : Allocation) : State := ⟨[(0, allocation)], 1, 24⟩
 
 private def invalidateField (writable : Bool) : Except Fault Register × State :=
-  let owner := Ty.aggregate "fixture.Owner" ⟨8, 4⟩ [(0, rule), (4, u32)]
+  let owner := Ty.aggregate "fixture.Owner" ⟨8, 4⟩ [(0, .object rule), (4, .object u32)]
   let initial := state ⟨16, owner, [(0, value 17), (4, value 31)], true, false⟩
   let pointer := Value.pointer (.pointer writable false rule) ⟨0, 0⟩
   (Prim.invalidateObject (.constant (.value pointer))).eval [] (fun _ => none) initial
