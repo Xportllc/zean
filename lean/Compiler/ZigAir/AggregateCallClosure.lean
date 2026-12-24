@@ -6,6 +6,7 @@ import Compiler.ZigAir.StaticRecordTable
 import Compiler.ZigAir.StaticByteSlice
 import Compiler.ZigAir.AggregatePrimitives
 import Compiler.ZigAir.ContextSlot
+import Compiler.ZigAir.FrameSlotRead
 import Compiler.ZigAir.AggregateCall
 import Compiler.ZigAir.TaggedUnion
 import Compiler.ZigAir.OptionalRecordAir
@@ -30,6 +31,9 @@ inductive Prim where
   | contextSlotField (source : Ref) (offset : Nat)
   | contextSlotLoad (source field : Ref) (offset : Nat)
   | contextSlotStore (source field : Ref) (offset : Nat) (value : Sum Ref (List UInt8))
+  | frameSlotReadCast (frame : Ty) (source : Ref)
+  | frameSlotReadField (source : Ref) (offset : Nat)
+  | frameSlotReadLoad (source field : Ref) (offset : Nat)
   | returnSlotAlias (slot : Nat)
   | invoke (target : Nat) (arguments : List Ref)
   | invokeWithConstants (target : Nat) (arguments : List CallArgument)
@@ -107,6 +111,12 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     match stored with
     | .ok after => (.ok (.value (.scalar .unit)), after)
     | .error fault => (.error fault, state)
+  | .frameSlotReadCast frame source =>
+    ((source.value env >>= FrameSlotRead.cast state frame).map Register.value, state)
+  | .frameSlotReadField source offset =>
+    ((source.value env >>= (FrameSlotRead.fieldPointer state · offset)).map Register.value, state)
+  | .frameSlotReadLoad source field offset =>
+    ((do FrameSlotRead.load state (← source.value env) (← field.value env) offset), state)
   | .returnSlotAlias slot => ((Ref.local slot).eval env, state)
   | .local (.primitive (.load pointer)) =>
     let result := do

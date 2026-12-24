@@ -190,9 +190,37 @@ private def linkedPointee (definitions : List Captured.Raw) : Option Ty := do
   let first :: _ ← CapturedAggregateCalls.resolveExternPointees (deferredPointer :: definitions) | none
   Captured.typeOf 17 first
 
-example : (linkedPointee [externType 7 "fixture.Slot"]).isSome = true := by decide +kernel
-example : linkedPointee [externType 8 "fixture.Slot"] = none := by decide +kernel
+example : (linkedPointee [externType 7 "fixture.Slot"]).isSome = true := by rfl'
+example : linkedPointee [externType 8 "fixture.Slot"] = none := by rfl'
 example : linkedPointee [externType 7 "fixture.Slot", externType 7 "fixture.Other"] = none := by
-  decide +kernel
+  rfl'
+
+private def frameSlot : Ty :=
+  .aggregate "fixture.FrameSlot" ⟨128, 16⟩ [(0, .object (.array 128 ContextSlot.byte))]
+
+private def frameTag : Scalar.EnumDecl :=
+  ⟨"fixture.FrameTag", "fixture.zig", "fixture", 8, [("root", 1)]⟩
+
+private def frameType : Ty :=
+  .aggregate "fixture.Frame" ⟨128, 4⟩
+    [(0, .scalar (.enumeration frameTag)), (1, .scalar (.enumeration frameTag)),
+      (2, .scalar (.int false 8)), (3, .scalar (.int false 8)),
+      (4, .scalar ContextSlot.word), (8, .scalar ContextSlot.word),
+      (12, .scalar ContextSlot.word), (16, .scalar ContextSlot.word),
+      (20, .scalar ContextSlot.word), (24, .scalar ContextSlot.word),
+      (28, .object (.array 100 ContextSlot.byte))]
+
+private def readFrame (allocation : Allocation) (offset : Nat) : Except Fault Register := do
+  let heap := state allocation
+  let view ← FrameSlotRead.cast heap frameType (.pointer (.pointer false false frameSlot) ⟨0, 0⟩)
+  let field ← FrameSlotRead.fieldPointer heap view offset
+  FrameSlotRead.load heap view field offset
+
+example : readFrame ⟨16, frameSlot, wordBytes, false, false⟩ 8 =
+    .ok (.value (.scalar (.int false 32 305419896))) := by rfl'
+example : readFrame ⟨16, frameSlot, [], false, false⟩ 8 = .error .uninitialized := by rfl'
+example : readFrame ⟨16, frameSlot, [(0, .scalar (.int false 8 2))], false, false⟩ 0 =
+    .error .memoryValidity := by rfl'
+example : readFrame ⟨20, frameSlot, wordBytes, false, false⟩ 8 = .error .memoryValidity := by rfl'
 
 end Compiler.Tests.ZigAir.RowValidatorAirTests

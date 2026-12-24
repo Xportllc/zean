@@ -492,6 +492,37 @@ private def contextOperation (input : Input) (inst : Raw) (tag : String) :
     let field ← contextProjection input.table inst
     pure (.contextSlotField (reference field.reference) field.offset)
 
+private def frameReadProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
+  let field ← fieldProjection table inst
+  require (!field.writable && !field.many && FrameSlotRead.isFrame field.owner)
+  let child ← typeOf 17 field.declared
+  require (fieldType field.owner field.offset == some child &&
+    (← typeOf 17 (← inst.get "type")) == .pointer false false child)
+  pure field
+
+private def frameReadOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  if tag == "ptr_cast" then
+    let target ← inst.get "type"
+    let .pointer false false frame ← typeOf 17 target | none
+    let operand ← inst.get "operand"
+    let .pointer false false slot ← referenceType input.table operand | none
+    require (FrameSlotRead.isFrame frame && FrameSlotRead.isSlot slot)
+    let source ← referenceTypeRaw input.table operand
+    require ((← (← source.get "child").textAt "containerLayout") == "extern" &&
+      (← (← target.get "child").textAt "containerLayout") == "extern")
+    pure (.frameSlotReadCast frame (reference (← Captured.reference operand)))
+  else if tag == "load" then
+    let .local fieldId ← Captured.reference (← inst.get "operand") | none
+    let field ← frameReadProjection input.table (← input.table[fieldId]?)
+    let .scalar scalar ← typeOf 17 field.declared | none
+    require ((← typeOf 17 (← inst.get "type")) == .scalar scalar)
+    pure (.frameSlotReadLoad (reference field.reference) (.local fieldId) field.offset)
+  else
+    require (tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_")
+    let field ← frameReadProjection input.table inst
+    pure (.frameSlotReadField (reference field.reference) field.offset)
+
 private def operation (earlier : List (Entry loops)) (input : Input)
     (arrayArgument : Option ArrayArgument) (inst : Raw) :
     Option DecodedPrim := do
@@ -522,6 +553,8 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     else pure (.aggregate (.invokeWithConstants target arguments))
   else if let some context := contextOperation input inst tag then
     pure (.aggregate context)
+  else if let some frame := frameReadOperation input inst tag then
+    pure (.aggregate frame)
   else if ["get_union_tag", "set_union_tag", "union_init"].contains tag then
     pure (.aggregate (← unionOperation input inst tag))
   else if ["add_with_overflow", "sub_with_overflow", "mul_with_overflow"].contains tag then
