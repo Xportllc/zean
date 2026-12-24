@@ -517,6 +517,12 @@ private def compare (table : List Raw) (inst : Raw) (op : Scalar.Comparison) : O
     require ((op == .eq || op == .ne) && referenceType table right == some (.scalar (.enumeration decl)) &&
       (← typeOf 17 (← inst.get "type")) == .scalar .bool)
     pure (.scalar (.compareEnum (op == .eq) (← scalarRef left) (← scalarRef right)))
+  else if referenceType table left == some (.scalar .bool) ||
+      referenceType table right == some (.scalar .bool) then
+    require ((op == .eq || op == .ne) && referenceType table left == some (.scalar .bool) &&
+      referenceType table right == some (.scalar .bool) &&
+      (← typeOf 17 (← inst.get "type")) == .scalar .bool)
+    pure (.scalar (.compareBool (op == .eq) (← scalarRef left) (← scalarRef right)))
   else scalarBinary table inst (.comparison op)
 
 private def byteTransfer (table : List Raw) (inst : Raw) (operation : Ref → Ref → Prim) : Option Prim := do

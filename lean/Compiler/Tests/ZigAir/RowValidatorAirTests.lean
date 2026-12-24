@@ -29,6 +29,23 @@ example : terminalBody 0 false =
 example : (terminalBody 1 false).isNone = true := by rfl'
 example : (terminalBody 0 true).isNone = true := by rfl'
 
+private def decodedBoolComparison (tag : String) (right : Int) : Option MemoryAir.Prim :=
+  let type := Captured.Raw.object [("kind", .string "bool")]
+  let operand (bit : Int) := Captured.Raw.object
+    [("kind", .string "constant"), ("type", type), ("value", .number bit)]
+  Captured.primitive [] (.object [("index", .number 0), ("tag", .string tag),
+    ("payloadVisited", .boolean true), ("type", type), ("lhs", operand 1), ("rhs", operand right)])
+
+example : (decodedBoolComparison "cmp_eq" 1).map
+    (fun prim => (prim.eval [] (fun _ => none) {}).1) = some (.ok (.scalar (.bool true))) := by
+  rfl'
+
+example : (decodedBoolComparison "cmp_neq" 0).map
+    (fun prim => (prim.eval [] (fun _ => none) {}).1) = some (.ok (.scalar (.bool true))) := by
+  rfl'
+
+example : (decodedBoolComparison "cmp_lt" 0).isNone = true := by rfl'
+
 private def eventClass : Scalar.EnumDecl :=
   ⟨"fixture.EventClass", "fixture.zig", "fixture", 32, [("first", 1), ("last", 4294967295)]⟩
 

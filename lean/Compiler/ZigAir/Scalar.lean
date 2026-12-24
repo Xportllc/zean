@@ -130,6 +130,7 @@ inductive Prim where
   | booleanNot (operand : Ref)
   | boolToInt (operand : Ref)
   | comparison (op : Comparison) (left right : Ref)
+  | compareBool (equal : Bool) (left right : Ref)
   | compareEnum (equal : Bool) (left right : Ref)
   | enumInTags (operand : Ref) (tags : List Nat)
   | inRanges (operand : Ref) (ranges : List (Int × Int))
@@ -165,6 +166,10 @@ def Prim.eval (prim : Prim) (args : List Value) (env : Env) : Result := do
     let .int s n x ← left.eval env | .error .malformed
     let .int t m y ← right.eval env | .error .malformed
     if s = t ∧ n = m then .ok (.bool (op.eval x y)) else .error .malformed
+  | .compareBool equal left right =>
+    let .bool x ← left.eval env | .error .malformed
+    let .bool y ← right.eval env | .error .malformed
+    return .bool ((x == y) == equal)
   | .compareEnum equal left right =>
     let .enumTag leftDecl leftTag ← left.eval env | .error .malformed
     let .enumTag rightDecl rightTag ← right.eval env | .error .malformed
