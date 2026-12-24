@@ -435,6 +435,32 @@ private def refArgument : AggregateCallClosure.CallArgument → Option Aggregate
   | .inl ref => some ref
   | .inr _ => none
 
+private def recordLiteral : Nat → Raw → Raw → Option AggregateAir.Register
+  | 0, _, _ => none
+  | fuel + 1, declared, literal => do
+    require (Raw.equal 128 declared (← literal.get "type"))
+    let type ← typeOf 17 declared
+    if literal.textAt "kind" == some "aggregate" then
+      let .object properties := literal | none
+      let .aggregate .. := type | none
+      let fields ← declared.listAt "fields"
+      let members ← literal.listAt "fields"
+      require (properties.length == 3 && fields.length == members.length)
+      let values ← (fields.zip members).mapM fun (field, member) => do
+        let child ← field.get "type"
+        if (zeroStorage 17 child).isSome then
+          singletonValue 17 child member
+          pure none
+        else
+          return some (← field.natAt "offset", ← recordLiteral fuel child member)
+      let result ← (AggregateObject.initRecord type (values.filterMap id)).toOption
+      require (result.hasType type)
+      pure result
+    else
+      let .constant value ← Captured.reference literal | none
+      require (value.hasType type)
+      pure (.value value)
+
 private def contextProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
   let field ← fieldProjection table inst
   require (!field.many && ContextSlot.isImage field.owner)
@@ -517,7 +543,12 @@ private def frameReadOperation (input : Input) (inst : Raw) (tag : String) :
       (← (← target.get "child").textAt "containerLayout") == "extern")
     pure (.frameSlotReadCast frame (reference (← Captured.reference operand)))
   else if tag == "load" then
-    let .local fieldId ← Captured.reference (← inst.get "operand") | none
+    let operand ← inst.get "operand"
+    if let some (.pointer false false frame) := referenceType input.table operand then
+      if FrameSlotRead.isFrame frame then
+        require ((← typeOf 17 (← inst.get "type")) == frame)
+        return .frameSlotSnapshot (reference (← Captured.reference operand))
+    let .local fieldId ← Captured.reference operand | none
     let field ← frameReadProjection input.table (← input.table[fieldId]?)
     let .scalar scalar ← typeOf 17 field.declared | none
     require ((← typeOf 17 (← inst.get "type")) == .scalar scalar)
@@ -559,6 +590,17 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     pure (.aggregate context)
   else if let some frame := frameReadOperation input inst tag then
     pure (.aggregate frame)
+  else if (tag == "store" || tag == "store_safe") &&
+      (inst.get "rhs" >>= (·.textAt "kind")) == some "aggregate" then
+    let .object properties := inst | none
+    let destination ← inst.get "lhs"
+    let .pointer true false type ← referenceType input.table destination | none
+    let declared ← (← referenceTypeRaw input.table destination).get "child"
+    require (properties.length == 6 && (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+    let value ← recordLiteral 17 declared (← inst.get "rhs")
+    require (value.hasType type)
+    pure (.aggregate (.local (.primitive (.store (reference (← Captured.reference destination))
+      (.constant value)))))
   else if (tag == "store" || tag == "store_safe") &&
       (inst.get "rhs" >>= (·.textAt "kind")) == some "byteArrayConstant" then
     let .object properties := inst | none

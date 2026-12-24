@@ -67,4 +67,27 @@ def load (state : State) (source pointer : Value) (offset : Nat) : Except Fault 
     | _, _ => throw .unsupported
   | result => result.map Register.value
 
+/-- Frame copies retain the frame's typed leaves, including the reserved
+tail, when a readonly frame pointer is backed by a byte slot. -/
+def snapshot (state : State) (source : Value) : Except Fault Register := do
+  match AggregateAir.load state source with
+  | .error .unsupported =>
+    let .pointer (.pointer false false frame@(.aggregate _ _ fields)) _ := source
+      | .error .unsupported
+    if !isFrame frame then throw .unsupported
+    let leaves ← fields.flatMapM fun (offset, field) => do
+      let selected ← fieldPointer state source offset
+      match field.type, selected with
+      | .array 100 child, .pointer _ address => do
+        if child != byte then throw .unsupported
+        let bytes ← ByteRange.read state address 100
+        pure (ByteSlice.cellsFrom bytes offset)
+      | .scalar _, _ =>
+        let .value value ← load state source selected offset | .error .malformed
+        pure [(offset, value)]
+      | _, _ => throw .unsupported
+    if !leaves.valid frame then throw .malformed
+    pure (.aggregate frame leaves)
+  | result => result
+
 end Compiler.ZigAir.FrameSlotRead

@@ -35,6 +35,7 @@ inductive Prim where
   | frameSlotReadCast (frame : Ty) (source : Ref)
   | frameSlotReadField (source : Ref) (offset : Nat)
   | frameSlotReadLoad (source field : Ref) (offset : Nat)
+  | frameSlotSnapshot (source : Ref)
   | returnSlotAlias (slot : Nat)
   | invoke (target : Nat) (arguments : List Ref)
   | invokeWithConstants (target : Nat) (arguments : List CallArgument)
@@ -118,6 +119,8 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     ((source.value env >>= (FrameSlotRead.fieldPointer state · offset)).map Register.value, state)
   | .frameSlotReadLoad source field offset =>
     ((do FrameSlotRead.load state (← source.value env) (← field.value env) offset), state)
+  | .frameSlotSnapshot source =>
+    (source.value env >>= FrameSlotRead.snapshot state, state)
   | .storeByteArrayLiteral destination bytes =>
     match destination.value env >>= (AggregatePrimitives.storeByteArray state · bytes) with
     | .ok after => (.ok (.value (.scalar .unit)), after)
