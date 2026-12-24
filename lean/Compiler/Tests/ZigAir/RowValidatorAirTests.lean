@@ -285,8 +285,8 @@ private def initializedTail : List UInt8 :=
 private def copyFrameSlot : Except Fault (Register × Option Value) := do
   let header : Cells := [(0, .scalar (.enumTag frameTag 1)), (1, .scalar (.enumTag frameTag 1)),
     (2, .scalar (.int false 8 0)), (3, .scalar (.int false 8 0))]
-  let words := [4,8,12,16,20,24].map fun offset => (offset, value (305419888 + offset))
-  let tail := initializedTail.zipIdx.map fun (byte, index) =>
+  let words : Cells := [4,8,12,16,20,24].map fun offset => (offset, value (305419888 + offset))
+  let tail : Cells := initializedTail.zipIdx.map fun (byte, index) =>
     (index + 28, Value.scalar (.int false 8 byte.toNat))
   let memory : State := ⟨[(0, ⟨16, .array 2 frameSlot, [(128, .scalar (.int false 8 42))],
     true, false⟩)], 1, 272⟩
