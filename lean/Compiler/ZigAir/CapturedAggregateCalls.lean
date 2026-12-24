@@ -437,20 +437,20 @@ private def refArgument : AggregateCallClosure.CallArgument → Option Aggregate
 
 private def contextProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
   let field ← fieldProjection table inst
-  require (!field.writable && !field.many && ContextSlot.isImage field.owner)
+  require (!field.many && ContextSlot.isImage field.owner)
   let child ← typeOf 17 field.declared
   require (fieldType field.owner field.offset == some child &&
-    (← typeOf 17 (← inst.get "type")) == .pointer false false child)
+    (← typeOf 17 (← inst.get "type")) == .pointer field.writable false child)
   pure field
 
 private def contextOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   if tag == "ptr_cast" then
     let target ← inst.get "type"
-    let .pointer false false image ← typeOf 17 target | none
+    let .pointer writable false image ← typeOf 17 target | none
     let operand ← inst.get "operand"
-    let .pointer false false slot ← referenceType input.table operand | none
-    require (ContextSlot.isImage image && ContextSlot.isSlot slot)
+    let .pointer sourceWritable false slot ← referenceType input.table operand | none
+    require (writable == sourceWritable && ContextSlot.isImage image && ContextSlot.isSlot slot)
     let source ← referenceTypeRaw input.table operand
     require ((← (← source.get "child").textAt "containerLayout") == "extern" &&
       (← (← target.get "child").textAt "containerLayout") == "extern")
@@ -463,6 +463,29 @@ private def contextOperation (input : Input) (inst : Raw) (tag : String) :
     require ([8, 32].contains width &&
       (← typeOf 17 (← inst.get "type")) == .scalar (.int false width))
     pure (.contextSlotLoad (reference field.reference) (.local fieldId) field.offset)
+  else if tag == "store_safe" || tag == "store" then
+    let .local fieldId ← Captured.reference (← inst.get "lhs") | none
+    let field ← contextProjection input.table (← input.table[fieldId]?)
+    let source ← inst.get "rhs"
+    let type ← typeOf 17 field.declared
+    require (field.writable && (← referenceType input.table source) == type &&
+      (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+    let operand ← match type with
+      | .scalar (.int false bits) => do
+        require ([8, 32].contains bits)
+        pure (.inl (reference (← Captured.reference source)))
+      | .array 3 byte => do
+        let .object props := source | none
+        require (byte == ContextSlot.byte && props.length == 3 &&
+          source.textAt "kind" == some "byteArrayConstant")
+        let values ← source.listAt "bytes"
+        require (values.length == 3)
+        pure (.inr (← values.mapM fun value => do
+          let byte ← value.natural
+          require (byte < 256)
+          pure (UInt8.ofNat byte)))
+      | _ => none
+    pure (.contextSlotStore (reference field.reference) (.local fieldId) field.offset operand)
   else
     require (tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_")
     let field ← contextProjection input.table inst
@@ -515,6 +538,14 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     require (props.length == 5 && [8, 32].contains decl.width &&
       (← referenceType input.table operand) == .scalar (.int false decl.width))
     pure (.aggregate (.checkedEnum decl (reference (← Captured.reference operand))))
+  else if tag == "bit_cast" &&
+      (inst.get "operand" >>= referenceTypeRaw input.table >>= (·.textAt "kind")) == some "finiteEnum" then
+    let .object props := inst | none
+    let operand ← inst.get "operand"
+    let .scalar (.enumeration decl) ← referenceType input.table operand | none
+    require (props.length == 5 && [8, 32].contains decl.width &&
+      (← typeOf 17 (← inst.get "type")) == .scalar (.int false decl.width))
+    pure (.aggregate (.enumToUnsigned decl (reference (← Captured.reference operand))))
   else if tag == "not" && (inst.get "type" >>= typeOf 17) == some (.scalar (.int false 32)) then
     let .object props := inst | none
     let operand ← inst.get "operand"

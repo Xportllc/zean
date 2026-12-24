@@ -29,6 +29,7 @@ inductive Prim where
   | contextSlotCast (image : Ty) (source : Ref)
   | contextSlotField (source : Ref) (offset : Nat)
   | contextSlotLoad (source field : Ref) (offset : Nat)
+  | contextSlotStore (source field : Ref) (offset : Nat) (value : Sum Ref (List UInt8))
   | returnSlotAlias (slot : Nat)
   | invoke (target : Nat) (arguments : List Ref)
   | invokeWithConstants (target : Nat) (arguments : List CallArgument)
@@ -46,6 +47,7 @@ inductive Prim where
   | staticEmptySlice
   | staticElementPointer (table : StaticRecordTable.Table) (index : Ref)
   | checkedEnum (decl : Scalar.EnumDecl) (operand : Ref)
+  | enumToUnsigned (decl : Scalar.EnumDecl) (operand : Ref)
   | complementU32 (operand : Ref)
   | widenErrorTag (operand : Ref)
   | bytesToU32 (operand : Ref)
@@ -96,6 +98,15 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     ((source.value env >>= (ContextSlot.fieldPointer state · offset)).map Register.value, state)
   | .contextSlotLoad source field offset =>
     ((do ContextSlot.load state (← source.value env) (← field.value env) offset), state)
+  | .contextSlotStore source field offset operand =>
+    let stored := do
+      let value ← match operand with
+        | .inl ref => ref.eval env
+        | .inr bytes => pure (.bytes (bytes.map fun byte => BitVec.ofNat 8 byte.toNat))
+      ContextSlot.store state (← source.value env) (← field.value env) offset value
+    match stored with
+    | .ok after => (.ok (.value (.scalar .unit)), after)
+    | .error fault => (.error fault, state)
   | .returnSlotAlias slot => ((Ref.local slot).eval env, state)
   | .local (.primitive (.load pointer)) =>
     let result := do
@@ -181,6 +192,10 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
         if bits != decl.width || ![8, 32].contains bits then throw .malformed
         if !decl.hasTag value.toNat then throw (.scalar .safetyPanic)
         pure (.value (.scalar (.enumTag decl value.toNat))), state)
+  | .enumToUnsigned decl ref =>
+    (do let .scalar (.enumTag actual tag) ← ref.value env | .error .malformed
+        if actual != decl || ![8, 32].contains decl.width || !decl.hasTag tag then throw .malformed
+        pure (.value (.scalar (.int false decl.width tag))), state)
   | .complementU32 ref =>
     (do let .scalar (.int false 32 value) ← ref.value env | .error .malformed
         pure (.value (.scalar (.int false 32 (4294967295 - value)))), state)

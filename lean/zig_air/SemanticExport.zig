@@ -448,6 +448,49 @@ fn emptySliceOrigin(value: Value, zcu: *Zcu) ?InternPool.Key.Ptr.BaseAddr.Uav {
     return origin;
 }
 
+fn staticByteArray(value: Value, ty: Type, zcu: *Zcu, buffer: []u8) ?[]const u8 {
+    if (ty.zigTypeTag(zcu) != .array or ty.sentinel(zcu) != null or
+        ty.childType(zcu).toIntern() != .u8_type or value.isUndef(zcu)) return null;
+    const length = ty.arrayLen(zcu);
+    if (length == 0 or length > buffer.len) return null;
+    const ip = &zcu.intern_pool;
+    const contents = switch (ip.indexToKey(value.toIntern())) {
+        .aggregate => |aggregate| aggregate.storage,
+        else => return null,
+    };
+    const bytes = buffer[0..@intCast(length)];
+    for (bytes, 0..) |*byte, index| {
+        byte.* = switch (contents) {
+            .bytes => |data| data.at(index, ip),
+            .elems => |elements| std.math.cast(u8, Value.fromInterned(elements[index]).getUnsignedInt(zcu) orelse return null) orelse return null,
+            .repeated_elem => |element| std.math.cast(u8, Value.fromInterned(element).getUnsignedInt(zcu) orelse return null) orelse return null,
+        };
+    }
+    return bytes;
+}
+
+fn writeByteValues(w: *Writer, bytes: []const u8) Writer.Error!void {
+    try w.writeByte('[');
+    for (bytes, 0..) |byte, index| {
+        if (index != 0) try w.writeByte(',');
+        try w.print("{d}", .{byte});
+    }
+    try w.writeByte(']');
+}
+
+fn writeByteArrayConstant(w: *Writer, value: Value, ty: Type, zcu: *Zcu, remaining: *usize) Writer.Error!bool {
+    var buffer: [64]u8 = undefined;
+    const bytes = staticByteArray(value, ty, zcu, &buffer) orelse return false;
+    if (bytes.len > remaining.*) return false;
+    remaining.* -= bytes.len;
+    try w.writeAll("{\"kind\":\"byteArrayConstant\",\"type\":");
+    try writeType(w, ty, zcu);
+    try w.writeAll(",\"bytes\":");
+    try writeByteValues(w, bytes);
+    try w.writeByte('}');
+    return true;
+}
+
 // Capture a complete, initialized anonymous byte array behind a const slice.
 // In particular, do not infer the initializer from a call to an equality helper.
 fn writeStaticByteSlice(w: *Writer, value: Value, ty: Type, zcu: *Zcu, remaining: *usize) Writer.Error!bool {
@@ -471,37 +514,20 @@ fn writeStaticByteSlice(w: *Writer, value: Value, ty: Type, zcu: *Zcu, remaining
         else => return false,
     };
     const object: Value = .fromInterned(origin.val);
-    if (object.isUndef(zcu)) return false;
     const array = object.typeOf(zcu);
-    if (array.zigTypeTag(zcu) != .array or array.sentinel(zcu) != null or
-        array.arrayLen(zcu) != length or array.childType(zcu).toIntern() != .u8_type)
-        return false;
-    const contents = switch (ip.indexToKey(origin.val)) {
-        .aggregate => |aggregate| aggregate.storage,
-        else => return false,
-    };
-    const count: usize = @intCast(length);
-    var bytes: [256]u8 = undefined;
-    for (bytes[0..count], 0..) |*byte, index| {
-        byte.* = switch (contents) {
-            .bytes => |data| data.at(index, ip),
-            .elems => |elements| std.math.cast(u8, Value.fromInterned(elements[index]).getUnsignedInt(zcu) orelse return false) orelse return false,
-            .repeated_elem => |element| std.math.cast(u8, Value.fromInterned(element).getUnsignedInt(zcu) orelse return false) orelse return false,
-        };
-    }
-    remaining.* -= count;
+    var buffer: [256]u8 = undefined;
+    const bytes = staticByteArray(object, array, zcu, &buffer) orelse return false;
+    if (bytes.len != length) return false;
+    remaining.* -= bytes.len;
     try w.writeAll("{\"kind\":\"staticByteSlice\",\"type\":");
     try writeType(w, ty, zcu);
-    try w.print(",\"length\":{d},\"origin\":{{\"kind\":\"unnamedConstant\",\"byteOffset\":0,\"objectType\":", .{count});
+    try w.print(",\"length\":{d},\"origin\":{{\"kind\":\"unnamedConstant\",\"byteOffset\":0,\"objectType\":", .{bytes.len});
     try writeType(w, array, zcu);
     try w.writeAll(",\"pointerType\":");
     try writeType(w, .fromInterned(origin.orig_ty), zcu);
-    try w.writeAll("},\"bytes\":[");
-    for (bytes[0..count], 0..) |byte, index| {
-        if (index != 0) try w.writeByte(',');
-        try w.print("{d}", .{byte});
-    }
-    try w.writeAll("]}");
+    try w.writeAll("},\"bytes\":");
+    try writeByteValues(w, bytes);
+    try w.writeByte('}');
     return true;
 }
 
@@ -749,6 +775,7 @@ fn writeValue(w: *Writer, value: Value, zcu: *Zcu, depth: u8, remaining: *usize)
             else => {},
         }
     }
+    if (ty.zigTypeTag(zcu) == .array and try writeByteArrayConstant(w, value, ty, zcu, remaining)) return;
     if (ty.zigTypeTag(zcu) != .int and ty.zigTypeTag(zcu) != .bool)
         return json(w, .{ .kind = "unsupported", .reason = "constant-type" });
     // BigInt.format is exact below its fixed scratch capacity (at least 2048

@@ -70,6 +70,18 @@ example : loadImageWord wordBytes 16 = .ok (.value (.scalar (.int false 32 30541
 example : loadImageWord [] 16 = .error .uninitialized := by decide +kernel
 example : loadImageWord wordBytes 17 = .error .memoryValidity := by decide +kernel
 
+private def storeContextWord (writable : Bool) : Except Fault (List (BitVec 8)) := do
+  let state : State := ⟨[(0, ⟨16, .array 2 slotType,
+    [(24, .scalar (.int false 8 99))], writable, false⟩)], 1, 48⟩
+  let slot := Value.pointer (.pointer true false slotType) ⟨0, 0⟩
+  let .value image ← ContextSlot.cast state imageType slot | .error .malformed
+  let field ← ContextSlot.fieldPointer state image 8
+  let after ← ContextSlot.store state image field 8 (.value (.scalar (.int false 32 305419896)))
+  return (← ByteRange.read after ⟨0, 8⟩ 4) ++ (← ByteRange.read after ⟨0, 24⟩ 1)
+
+example : storeContextWord true = .ok [120, 86, 52, 18, 99] := by decide +kernel
+example : storeContextWord false = .error .readOnly := by decide +kernel
+
 example : (do let entry ← table.elementPointer (state (table.allocation 16)) 1
               let field ← Memory.fieldPointer (state (table.allocation 16)) entry 0
               Memory.load (state (table.allocation 16)) field) = .ok (value 31) := by
