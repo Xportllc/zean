@@ -47,7 +47,7 @@ example : (decodedBoolComparison "cmp_neq" 0).map
 example : (decodedBoolComparison "cmp_lt" 0).isNone = true := by rfl'
 
 private def packedWord : Ty :=
-  .aggregate "fixture.PackedWord" ⟨8, 8⟩ [(0, .object (.scalar (.int false 64)))]
+  .aggregate "fixture.PackedWord" ⟨8, 8⟩ [(0, .scalar (.int false 64))]
 
 private def packed (number : Int) : Register :=
   .aggregate packedWord [(0, .scalar (.int false 64 number))]
@@ -60,6 +60,45 @@ example : AggregatePrimitives.comparePackedWord false packedWord (packed 7) (pac
 
 example : AggregatePrimitives.comparePackedWord true packedWord (.aggregate packedWord []) (packed 7) =
     .error .uninitialized := by decide +kernel
+
+private def capturedPackedComparison : Captured.Raw :=
+  let hash := Captured.Raw.string (String.ofList (List.replicate 64 '0'))
+  let identity := [("sourceFile", Captured.Raw.string "fixture.zig"), ("sourceSha256", hash)]
+  let bits := Captured.Raw.object [("kind", .string "int"), ("bits", .number 64),
+    ("signedness", .string "unsigned")]
+  let word := Captured.Raw.object [("kind", .string "struct"), ("containerLayout", .string "packed"),
+    ("identity", .object (("name", .string "fixture.PackedWord") :: identity)),
+    ("layout", .object [("kind", .string "abi"), ("bytes", .number 8), ("alignment", .number 8)]),
+    ("fields", .array [.object [("index", .number 0), ("name", .string "raw"), ("offset", .number 0),
+      ("explicitAlignment", .null), ("type", bits)]])]
+  let bool := Captured.Raw.object [("kind", .string "bool")]
+  let ref (id : Int) := Captured.Raw.object [("kind", .string "instruction"), ("index", .number id)]
+  let op (id : Int) (tag : String) (ty : Captured.Raw) (fields : List (String × Captured.Raw)) :=
+    Captured.Raw.object ([("index", .number id), ("tag", .string tag), ("payloadVisited", .boolean true),
+      ("type", ty)] ++ fields)
+  .object (identity ++ [
+    ("name", .string "fixture.equal"), ("schema", .string "oksolc.fresh-air.v3"),
+    ("capturePoint", .string "after-sema-before-legalize"), ("sourceValidityConditionsPreserved", .boolean false),
+    ("bodyTraversal", .string "supported-structured-containers-only"),
+    ("configuration", .object [("arch", .string "aarch64"), ("os", .string "macos"),
+      ("pointerBits", .number 64), ("endianness", .string "little"), ("optimize", .string "ReleaseSafe"),
+      ("useLlvm", .boolean true), ("isTest", .boolean false)]),
+    ("signature", .object [("genericInstance", .boolean false), ("varArgs", .boolean false),
+      ("noaliasBits", .number 0), ("parameters", .array [word, word]), ("returnType", bool)]),
+    ("sourceValidity", .object [("schema", .string "oksolc.source-validity.v1"),
+      ("coverage", .string "runtime-slice-results"), ("complete", .boolean false), ("slices", .array [])]),
+    ("sourceOperationTags", .array []), ("body", .array ([0, 1, 2, 3].map Captured.Raw.number)),
+    ("instructions", .array [
+      op 0 "arg" word [("zirParameterIndex", .number 0)], op 1 "arg" word [("zirParameterIndex", .number 1)],
+      op 2 "cmp_eq" bool [("lhs", ref 0), ("rhs", ref 1)],
+      op 3 "ret_safe" (.object [("kind", .string "noreturn")]) [("operand", ref 2)]])])
+
+example : (do
+    let program ← CapturedAggregateCalls.decodeLooping [capturedPackedComparison]
+    let execution := AggregateLoopMachine.start program.toArray 0 [packed 7, packed 7] {}
+    let .finished (.ok (.value (.scalar (.bool answer)))) _ :=
+      AggregateLoopMachine.advance program.toArray 16 execution | none
+    some answer) = some true := by rfl'
 
 private def eventClass : Scalar.EnumDecl :=
   ⟨"fixture.EventClass", "fixture.zig", "fixture", 32, [("first", 1), ("last", 4294967295)]⟩

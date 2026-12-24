@@ -158,8 +158,7 @@ def bytesToU32 (bytes : List (BitVec 8)) : Except Fault Register := do
 that initialized integer independently of the register's cell representation. -/
 def comparePackedWord (equal : Bool) (owner : Ty) (left right : Register) :
     Except Fault Register := do
-  let .aggregate _ abi [(0, .object (.scalar (.int _ width)))] := owner |
-    throw .malformed
+  let .aggregate _ abi [(0, .scalar (.int _ width))] := owner | throw .malformed
   if width != 8 * abi.bytes || !left.hasType owner || !right.hasType owner then throw .malformed
   let .aggregate _ lhs := left | throw .malformed
   let .aggregate _ rhs := right | throw .malformed

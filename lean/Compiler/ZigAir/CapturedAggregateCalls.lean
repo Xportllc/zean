@@ -312,7 +312,7 @@ private def packedWordComparison (input : Input) (inst : Raw) (tag : String) :
   let right ← referenceTypeRaw input.table rhs
   require (packed.textAt "containerLayout" == some "packed" &&
     right.textAt "containerLayout" == some "packed")
-  let owner@(.aggregate _ abi [(0, .object (.scalar (.int _ width)))]) ← typeOf 17 packed | none
+  let owner@(.aggregate _ abi [(0, .scalar (.int _ width))]) ← typeOf 17 packed | none
   require (width == 8 * abi.bytes && (← typeOf 17 right) == owner)
   pure (.comparePackedWord (tag == "cmp_eq") owner (reference (← Captured.reference lhs))
     (reference (← Captured.reference rhs)))
