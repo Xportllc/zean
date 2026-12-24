@@ -75,7 +75,7 @@ def snapshot (state : State) (source : Value) : Except Fault Register := do
     let .pointer (.pointer false false frame@(.aggregate _ _ fields)) _ := source
       | .error .unsupported
     if !isFrame frame then throw .unsupported
-    let leaves ← fields.flatMapM fun (offset, field) => do
+    let leaves : Cells ← fields.flatMapM fun (offset, field) => do
       let selected ← fieldPointer state source offset
       match field.type, selected with
       | .array 100 child, .pointer _ address => do
