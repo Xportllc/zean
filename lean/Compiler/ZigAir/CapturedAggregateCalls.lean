@@ -301,6 +301,22 @@ private def byteCompareOperation (input : Input) (inst : Raw) (tag : String) :
     pure (.compareBytePointers (tag == "cmp_eq") (reference (← Captured.reference lhs))
       (reference (← Captured.reference rhs)))
 
+private def packedWordComparison (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  let .object properties := inst | none
+  require (["cmp_eq", "cmp_neq"].contains tag && properties.length == 6 &&
+    (← typeOf 17 (← inst.get "type")) == .scalar .bool)
+  let lhs ← inst.get "lhs"
+  let rhs ← inst.get "rhs"
+  let packed ← referenceTypeRaw input.table lhs
+  let right ← referenceTypeRaw input.table rhs
+  require (packed.textAt "containerLayout" == some "packed" &&
+    right.textAt "containerLayout" == some "packed")
+  let owner@(.aggregate _ abi [(0, .object (.scalar (.int _ width)))]) ← typeOf 17 packed | none
+  require (width == 8 * abi.bytes && (← typeOf 17 right) == owner)
+  pure (.comparePackedWord (tag == "cmp_eq") owner (reference (← Captured.reference lhs))
+    (reference (← Captured.reference rhs)))
+
 private def overflowOperation (input : Input) (inst : Raw) (op : Scalar.Arithmetic) :
     Option AggregateCallClosure.Prim := do
   let .object properties := inst | none
@@ -658,6 +674,8 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     require (properties.length == 5 &&
       (← typeOf 17 (← inst.get "type")) == .errorValue .globalTag [])
     pure (.aggregate (.widenErrorTag (reference (← Captured.reference operand))))
+  else if let some comparison := packedWordComparison input inst tag then
+    pure (.aggregate comparison)
   else if let some bytes := byteCompareOperation input inst tag then
     pure (.aggregate bytes)
   else if let some operation := errorObjectOperation input inst tag then pure operation

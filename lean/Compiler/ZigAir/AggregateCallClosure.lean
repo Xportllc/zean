@@ -58,6 +58,7 @@ inductive Prim where
   | widenErrorTag (operand : Ref)
   | bytesToU32 (operand : Ref)
   | compareBytePointers (equal : Bool) (left right : Ref)
+  | comparePackedWord (equal : Bool) (owner : Ty) (left right : Ref)
   | wordArrayInit (elements : List Ref)
   | wordArrayElement (array index : Ref)
   | recordField (operand : Ref) (offset : Nat) (type : Ty)
@@ -228,6 +229,8 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
         AggregatePrimitives.bytesToU32 data, state)
   | .compareBytePointers equal lhs rhs =>
     ((do AggregatePrimitives.compareBytePointers equal state (← lhs.value env) (← rhs.value env)), state)
+  | .comparePackedWord equal owner lhs rhs =>
+    ((do AggregatePrimitives.comparePackedWord equal owner (← lhs.eval env) (← rhs.eval env)), state)
   | .wordArrayInit elements =>
     let result := elements.mapM fun ref => do
       let .scalar (.int false 64 word) ← ref.value env | .error .malformed

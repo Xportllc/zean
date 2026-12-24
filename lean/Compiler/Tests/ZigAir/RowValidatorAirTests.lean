@@ -46,6 +46,21 @@ example : (decodedBoolComparison "cmp_neq" 0).map
 
 example : (decodedBoolComparison "cmp_lt" 0).isNone = true := by rfl'
 
+private def packedWord : Ty :=
+  .aggregate "fixture.PackedWord" ⟨8, 8⟩ [(0, .object (.scalar (.int false 64)))]
+
+private def packed (number : Int) : Register :=
+  .aggregate packedWord [(0, .scalar (.int false 64 number))]
+
+example : AggregatePrimitives.comparePackedWord true packedWord (packed 7) (packed 7) =
+    .ok (.value (.scalar (.bool true))) := by decide +kernel
+
+example : AggregatePrimitives.comparePackedWord false packedWord (packed 7) (packed 9) =
+    .ok (.value (.scalar (.bool true))) := by decide +kernel
+
+example : AggregatePrimitives.comparePackedWord true packedWord (.aggregate packedWord []) (packed 7) =
+    .error .uninitialized := by decide +kernel
+
 private def eventClass : Scalar.EnumDecl :=
   ⟨"fixture.EventClass", "fixture.zig", "fixture", 32, [("first", 1), ("last", 4294967295)]⟩
 

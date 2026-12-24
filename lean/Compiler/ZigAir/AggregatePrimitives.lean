@@ -154,6 +154,19 @@ def bytesToU32 (bytes : List (BitVec 8)) : Except Fault Register := do
   let value := first.toNat + 256 * second.toNat + 65536 * third.toNat + 16777216 * fourth.toNat
   pure (.value (.scalar (.int false 32 value)))
 
+/-- A single integer spanning a packed record is its entire value. Compare
+that initialized integer independently of the register's cell representation. -/
+def comparePackedWord (equal : Bool) (owner : Ty) (left right : Register) :
+    Except Fault Register := do
+  let .aggregate _ abi [(0, .object (.scalar (.int _ width)))] := owner |
+    throw .malformed
+  if width != 8 * abi.bytes || !left.hasType owner || !right.hasType owner then throw .malformed
+  let .aggregate _ lhs := left | throw .malformed
+  let .aggregate _ rhs := right | throw .malformed
+  let some x := lhs.lookup 0 | throw .uninitialized
+  let some y := rhs.lookup 0 | throw .uninitialized
+  pure (.value (.scalar (.bool ((x == y) == equal))))
+
 /-- Compare current byte addresses, including valid one-past pointers. No byte is read. -/
 def compareBytePointers (equal : Bool) (state : State) (left right : Value) :
     Except Fault Register := do
