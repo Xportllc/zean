@@ -591,6 +591,17 @@ private def operation (earlier : List (Entry loops)) (input : Input)
   else if let some frame := frameReadOperation input inst tag then
     pure (.aggregate frame)
   else if (tag == "store" || tag == "store_safe") &&
+      (inst.get "rhs" >>= (·.textAt "kind")) == some "undefined" then
+    let .object properties := inst | none
+    let destination ← inst.get "lhs"
+    let .pointer true false (child@(.aggregate ..)) ← referenceType input.table destination | none
+    let fill@(.object fields) ← inst.get "rhs" | none
+    let layout ← child.layout
+    require (properties.length == 6 && fields.length == 2 && layout.bytes > 0 &&
+      (← typeOf 17 (← fill.get "type")) == child &&
+      (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+    pure (.aggregate (.local (.primitive (.invalidateObject (reference (← Captured.reference destination))))))
+  else if (tag == "store" || tag == "store_safe") &&
       (inst.get "rhs" >>= (·.textAt "kind")) == some "aggregate" then
     let .object properties := inst | none
     let destination ← inst.get "lhs"

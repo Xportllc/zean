@@ -53,6 +53,20 @@ private def table : StaticRecordTable.Table :=
 
 private def state (allocation : Allocation) : State := ⟨[(0, allocation)], 1, 24⟩
 
+private def invalidateField (writable : Bool) : Except Fault Register × State :=
+  let owner := Ty.aggregate "fixture.Owner" ⟨8, 4⟩ [(0, rule), (4, u32)]
+  let initial := state ⟨16, owner, [(0, value 17), (4, value 31)], true, false⟩
+  let pointer := Value.pointer (.pointer writable false rule) ⟨0, 0⟩
+  (Prim.invalidateObject (.constant (.value pointer))).eval [] (fun _ => none) initial
+
+example : (invalidateField true).1 = .ok (.value (.scalar .unit)) ∧
+    ((invalidateField true).2.heap.lookup 0).map (·.cells) = some [(4, value 31)] := by
+  decide +kernel
+
+example : (invalidateField false).1 = .error .readOnly ∧
+    ((invalidateField false).2.heap.lookup 0).map (·.cells) = some [(0, value 17), (4, value 31)] := by
+  decide +kernel
+
 private def alignedArgument (offset : Nat) : Register :=
   .value (.pointer (.pointer false false (.array 4 StaticByteSlice.byte)) ⟨0, offset⟩)
 

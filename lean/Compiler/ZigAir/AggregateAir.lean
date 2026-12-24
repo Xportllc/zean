@@ -180,6 +180,7 @@ inductive Prim where
   | memory (operation : MemoryAir.Prim)
   | load (pointer : Ref)
   | store (pointer value : Ref)
+  | invalidateObject (pointer : Ref)
   | fieldPointer (pointer : Ref) (offset : Nat)
   | arrayElementPointer (pointer index : Ref)
   | scalarByteArray (writable : Bool) (alignment count : Nat) (pointer : Ref)
@@ -203,6 +204,10 @@ def Prim.transition (prim : Prim) (args : List Register) (env : Env) (state : St
   | .load pointer => return (← AggregateAir.load state (← pointer.value env), state)
   | .store pointer value =>
     let after ← AggregateAir.store state (← pointer.value env) (← value.eval env)
+    .ok (.value (.scalar .unit), after)
+  | .invalidateObject pointer =>
+    let .pointer (.pointer writable false child) address ← pointer.value env | .error .malformed
+    let after ← Memory.invalidate state writable child address
     .ok (.value (.scalar .unit), after)
   | .fieldPointer pointer offset => return (.value (← Memory.fieldPointer state (← pointer.value env) offset), state)
   | .arrayElementPointer pointer index =>
