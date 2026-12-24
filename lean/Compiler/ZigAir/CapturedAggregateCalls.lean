@@ -4,6 +4,7 @@
 -/
 import Compiler.ZigAir.AggregateCallClosure
 import Compiler.ZigAir.CapturedCallMachine
+import Std.Data.HashMap
 
 /-! Decode a finite, acyclic closure of captured aggregate helpers. This
 reuses the captured control decoder, keeps its source guard instructions,
@@ -603,6 +604,55 @@ private def operation (earlier : List (Entry loops)) (input : Input)
       match child with | .array .. | .record .. => none | _ => pure ()
     pure (.memory (← Captured.primitive input.mapping inst input.table))
 
+private abbrev ExternLayouts := Std.HashMap Nat (Option Raw)
+
+private def collectExternLayouts : Nat → Raw → ExternLayouts → ExternLayouts
+  | 0, _, layouts => layouts
+  | fuel + 1, .array items, layouts =>
+    items.foldl (fun layouts item => collectExternLayouts fuel item layouts) layouts
+  | fuel + 1, raw@(.object properties), layouts =>
+    let layouts := Id.run do
+      if raw.textAt "kind" != some "struct" || raw.textAt "containerLayout" != some "extern" then
+        return layouts
+      let some key := raw.natAt "captureExternType" | return layouts
+      let entry := match layouts[key]? with
+        | none => some raw
+        | some prior => prior.filter (fun candidate => raw.equal 128 candidate)
+      return layouts.insert key entry
+    properties.foldl (fun layouts (_, value) => collectExternLayouts fuel value layouts) layouts
+  | _ + 1, _, layouts => layouts
+
+private def linkExternLayouts (layouts : ExternLayouts) : Nat → Raw → Option Raw
+  | 0, _ => none
+  | fuel + 1, .array items => return .array (← items.mapM (linkExternLayouts layouts fuel))
+  | fuel + 1, raw@(.object properties) => do
+    let kind := raw.textAt "kind"
+    require (kind != some "deferredExternStruct")
+    if kind == some "pointer" &&
+        (raw.get "child" >>= (·.textAt "kind")) == some "deferredExternStruct" then
+      let marker@(.object fields) ← raw.get "child" | none
+      require (fields.length == 2)
+      let key ← marker.natAt "captureExternType"
+      let declaration ← (← layouts[key]?)
+      let .aggregate .. ← typeOf 17 declaration | none
+      let abi ← declaration.get "layout"
+      let earlier ← raw.get "pointeeLayout"
+      require (earlier.equal 8 abi || (earlier.textAt "kind" == some "unsupported" &&
+        earlier.textAt "reason" == some "non-scalar-layout"))
+      pure (.object (properties.map fun (name, value) =>
+        (name, if name == "child" then declaration else if name == "pointeeLayout" then abi else value)))
+    else
+      return .object (← properties.mapM fun (name, value) =>
+        return (name, ← linkExternLayouts layouts fuel value))
+  | _ + 1, raw => some raw
+
+/-- Resolve deferred extern pointees using type indices from one compiler
+invocation. A missing, conflicting or unsupported declaration does not link.
+The usual pointer and instruction checks still run on the linked records. -/
+def resolveExternPointees (records : List Raw) : Option (List Raw) := do
+  let layouts := records.foldl (fun layouts raw => collectExternLayouts 128 raw layouts) {}
+  records.mapM (linkExternLayouts layouts 128)
+
 private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization) :
     Option (List (AggregateCallClosure.Function loops)) := do
   let entries ← records.foldlM (init := []) fun (earlier : List (Entry loops)) raw => do
@@ -635,9 +685,11 @@ private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optim
   pure (entries.map Entry.function)
 
 def decode (records : List Raw) (optimization : Optimization := .releaseSafe) :
-    Option (List AggregateCallClosure.Function) := decodeWith false records optimization
+    Option (List AggregateCallClosure.Function) := do
+  decodeWith false (← resolveExternPointees records) optimization
 
 def decodeLooping (records : List Raw) (optimization : Optimization := .releaseSafe) :
-    Option (List (AggregateCallClosure.Function true)) := decodeWith true records optimization
+    Option (List (AggregateCallClosure.Function true)) := do
+  decodeWith true (← resolveExternPointees records) optimization
 
 end Compiler.ZigAir.CapturedAggregateCalls

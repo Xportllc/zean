@@ -161,4 +161,38 @@ private def staticLength : Except Fault Register :=
 
 example : staticLength = .ok (.value (.scalar (.int false 64 3))) := by decide +kernel
 
+private def externLayout (bytes alignment : Nat) : Captured.Raw :=
+  .object [("kind", .string "abi"), ("bytes", .number bytes), ("alignment", .number alignment)]
+
+private def externType (key : Nat) (name : String) : Captured.Raw :=
+  .object [("kind", .string "struct"), ("containerLayout", .string "extern"),
+    ("captureExternType", .number key), ("layout", externLayout 16 16),
+    ("identity", .object [("name", .string name), ("sourceFile", .string "fixture.zig"),
+      ("sourceSha256", .string (String.ofList (List.replicate 64 '0')))]),
+    ("fields", .array [.object [("index", .number 0), ("name", .string "bytes"),
+      ("offset", .number 0), ("explicitAlignment", .number 16),
+      ("type", .object [("kind", .string "array"), ("length", .number 16),
+        ("sentinel", .null), ("layout", externLayout 16 1),
+        ("child", .object [("kind", .string "int"), ("bits", .number 8),
+          ("signedness", .string "unsigned")])])]])]
+
+private def deferredPointer : Captured.Raw :=
+  .object [("kind", .string "pointer"), ("layout", externLayout 16 8), ("sentinel", .null),
+    ("flags", .object [("size", .string "slice"), ("isConst", .boolean true),
+      ("isVolatile", .boolean false), ("allowZero", .boolean false), ("addressSpace", .string "generic"),
+      ("vectorIndex", .null), ("hostSizeBytes", .number 0), ("bitOffset", .number 0),
+      ("alignment", .null)]),
+    ("child", .object [("kind", .string "deferredExternStruct"), ("captureExternType", .number 7)]),
+    ("pointeeLayout", .object [("kind", .string "unsupported"),
+      ("reason", .string "non-scalar-layout")])]
+
+private def linkedPointee (definitions : List Captured.Raw) : Option Ty := do
+  let first :: _ ← CapturedAggregateCalls.resolveExternPointees (deferredPointer :: definitions) | none
+  Captured.typeOf 17 first
+
+example : (linkedPointee [externType 7 "fixture.Slot"]).isSome = true := by decide +kernel
+example : linkedPointee [externType 8 "fixture.Slot"] = none := by decide +kernel
+example : linkedPointee [externType 7 "fixture.Slot", externType 7 "fixture.Other"] = none := by
+  decide +kernel
+
 end Compiler.Tests.ZigAir.RowValidatorAirTests

@@ -21,6 +21,17 @@ fn writeType(w: *Writer, ty: Type, zcu: *Zcu) Writer.Error!void {
     return writeTypeDepth(w, ty, zcu, 0, &remaining);
 }
 
+// A pointer can be used before its extern struct's layout is needed. The
+// intern index ties the deferred pointee to a resolved type in this capture.
+fn deferredExternPointee(w: *Writer, ty: Type, zcu: *Zcu) Writer.Error!bool {
+    const ip = &zcu.intern_pool;
+    if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
+    const loaded = ip.loadStructType(ty.toIntern());
+    if (loaded.layout != .@"extern" or resolvedStruct(ty, zcu) != null) return false;
+    try json(w, .{ .kind = "deferredExternStruct", .captureExternType = @backingInt(ty.toIntern()) });
+    return true;
+}
+
 // Capturing must not trigger analysis or read unresolved container layout storage.
 // Struct callers separately check whether field offsets are byte-addressable.
 fn resolvedLayout(ty: Type, zcu: *Zcu) bool {
@@ -328,7 +339,8 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
                 .bitOffset = info.packed_offset.bit_offset,
             });
             try w.writeAll(",\"child\":");
-            try writeTypeDepth(w, ty.childType(zcu), zcu, depth + 1, remaining);
+            if (!try deferredExternPointee(w, ty.childType(zcu), zcu))
+                try writeTypeDepth(w, ty.childType(zcu), zcu, depth + 1, remaining);
             try w.writeAll(",\"layout\":");
             try writeLayout(w, ty, zcu);
             try w.writeAll(",\"pointeeLayout\":");
@@ -387,6 +399,8 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             try json(w, .{ .name = loaded.fqn.toSlice(ip), .sourceFile = file.sub_file_path, .sourceSha256 = @as([]const u8, &hex) });
             try w.writeAll(",\"containerLayout\":");
             try json(w, @tagName(loaded.layout));
+            if (loaded.layout == .@"extern")
+                try w.print(",\"captureExternType\":{d}", .{@backingInt(ty.toIntern())});
             try w.writeAll(",\"layout\":");
             try writeLayout(w, ty, zcu);
             try w.writeAll(",\"fields\":[");
