@@ -119,7 +119,7 @@ private def finiteEnum (raw : Raw) : Option Ty := do
   let abi@(.object layout) ← raw.get "layout" | none
   require (identity.length == 3 && backing.length == 3 && layout.length == 3)
   let fields ← raw.listAt "fields"
-  require (fields.length ≤ 64 && fields.all (fun field => match field with
+  require (fields.length ≤ 128 && fields.all (fun field => match field with
     | .object properties => properties.length == 3 | _ => false))
   let decl ← enumDeclaration raw
   require (enumText decl.name && enumText decl.sourceFile && decl.tags.all (enumText ∘ Prod.fst))

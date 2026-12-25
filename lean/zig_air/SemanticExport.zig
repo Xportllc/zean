@@ -84,7 +84,7 @@ fn resolvedTaggedUnion(ty: Type, zcu: *Zcu) ?InternPool.LoadedUnionType {
 }
 
 fn runtimeEnum(loaded: InternPool.LoadedEnumType, backing: Type, zcu: *Zcu) bool {
-    if (loaded.nonexhaustive or loaded.field_names.len == 0 or loaded.field_names.len > 64 or backing.zigTypeTag(zcu) != .int)
+    if (loaded.nonexhaustive or loaded.field_names.len == 0 or loaded.field_names.len > 128 or backing.zigTypeTag(zcu) != .int)
         return false;
     const info = backing.intInfo(zcu);
     return info.signedness == .unsigned and ((info.bits >= 1 and info.bits <= 8) or info.bits == 32);
@@ -247,7 +247,7 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             const tag_type: Type = .fromInterned(loaded.int_tag_type);
             if (tag_type.zigTypeTag(zcu) != .int or tag_type.intInfo(zcu).bits > 512)
                 return json(w, .{ .kind = "unsupported", .reason = "enum-backing-type" });
-            if (loaded.field_names.len > 64 or loaded.field_names.len > remaining.*)
+            if (loaded.field_names.len > 128 or loaded.field_names.len > remaining.*)
                 return json(w, .{ .kind = "unsupported", .reason = "enum-field-limit" });
             remaining.* -= loaded.field_names.len;
             const ip = &zcu.intern_pool;
