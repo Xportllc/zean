@@ -166,17 +166,24 @@ def comparePackedWord (equal : Bool) (owner : Ty) (left right : Register) :
   let some y := rhs.lookup 0 | throw .uninitialized
   pure (.value (.scalar (.bool ((x == y) == equal))))
 
-/-- Compare current byte addresses, including valid one-past pointers. No byte is read. -/
-def compareBytePointers (equal : Bool) (state : State) (left right : Value) :
+/-- Compare the addresses of admitted many-item pointers to the same element
+type. A zero-width access admits one-past pointers without reading a cell. -/
+def compareManyPointers (equal : Bool) (child : Ty) (state : State) (left right : Value) :
     Except Fault Register := do
-  let .pointer (.pointer _ true (.scalar (.int false 8))) lhs := left | .error .malformed
-  let .pointer (.pointer _ true (.scalar (.int false 8))) rhs := right | .error .malformed
-  let leftAllocation ← access state lhs ⟨0, 1⟩ false
-  let rightAllocation ← access state rhs ⟨0, 1⟩ false
+  let .pointer (.pointer _ true leftChild) lhs := left | .error .malformed
+  let .pointer (.pointer _ true rightChild) rhs := right | .error .malformed
+  if leftChild ≠ child ∨ rightChild ≠ child then throw .malformed
+  let some layout := child.layout | .error .unsupported
+  let leftAllocation ← access state lhs ⟨0, layout.alignment⟩ false
+  let rightAllocation ← access state rhs ⟨0, layout.alignment⟩ false
   if leftAllocation.type == StaticEmptySlice.storageType ||
       rightAllocation.type == StaticEmptySlice.storageType then throw .unsupported
   let same := leftAllocation.base + lhs.offset == rightAllocation.base + rhs.offset
   pure (.value (.scalar (.bool (same == equal))))
+
+/-- The byte comparison used by the captured equality helper. -/
+def compareBytePointers (equal : Bool) (state : State) (left right : Value) : Except Fault Register :=
+  compareManyPointers equal (.scalar (.int false 8)) state left right
 
 def wordArrayElement (words : List (BitVec 64)) (index : Nat) : Except Fault Register :=
   match words[index]? with

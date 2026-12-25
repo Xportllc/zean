@@ -282,7 +282,7 @@ private def wordArrayOperation (input : Input) (inst : Raw) (tag : String) :
     pure (.wordArrayElement (reference (← Captured.reference lhs))
       (reference (← Captured.reference rhs)))
 
-private def byteCompareOperation (input : Input) (inst : Raw) (tag : String) :
+private def byteCastOrPointerComparison (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   let .object properties := inst | none
   if tag == "bit_cast" then
@@ -296,10 +296,15 @@ private def byteCompareOperation (input : Input) (inst : Raw) (tag : String) :
       (← typeOf 17 (← inst.get "type")) == .scalar .bool)
     let lhs ← inst.get "lhs"
     let rhs ← inst.get "rhs"
-    let .pointer _ true (.scalar (.int false 8)) ← referenceType input.table lhs | none
-    let .pointer _ true (.scalar (.int false 8)) ← referenceType input.table rhs | none
-    pure (.compareBytePointers (tag == "cmp_eq") (reference (← Captured.reference lhs))
-      (reference (← Captured.reference rhs)))
+    let .pointer _ true child ← referenceType input.table lhs | none
+    let .pointer _ true rightChild ← referenceType input.table rhs | none
+    require (child == rightChild && child.layout.isSome)
+    let left := reference (← Captured.reference lhs)
+    let right := reference (← Captured.reference rhs)
+    if child == .scalar (.int false 8) then
+      pure (.compareBytePointers (tag == "cmp_eq") left right)
+    else
+      pure (.compareManyPointers (tag == "cmp_eq") child left right)
 
 private def packedWordComparison (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
@@ -728,7 +733,7 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     pure (.aggregate (.widenErrorTag (reference (← Captured.reference operand))))
   else if let some comparison := packedWordComparison input inst tag then
     pure (.aggregate comparison)
-  else if let some bytes := byteCompareOperation input inst tag then
+  else if let some bytes := byteCastOrPointerComparison input inst tag then
     pure (.aggregate bytes)
   else if let some operation := errorObjectOperation input inst tag then pure operation
   else if tag == "load" && (match inst.get "type" >>= typeOf 17 with
