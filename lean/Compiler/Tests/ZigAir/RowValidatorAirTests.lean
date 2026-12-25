@@ -232,6 +232,21 @@ example :
       (.pointer (.pointer false true StaticEmptySlice.byte) emptyAddress) =
       .error .unsupported := by decide +kernel
 
+private def slotPointerState : State :=
+  ⟨[(0, ⟨16, .array 2 slotType, [], true, false⟩)], 1, 48⟩
+
+private def slotPointer (writable : Bool) (offset : Nat) : Value :=
+  .pointer (.pointer writable true slotType) ⟨0, offset⟩
+
+example : AggregatePrimitives.compareManyPointers true slotType slotPointerState
+    (slotPointer true 16) (slotPointer false 16) = .ok (.value (.scalar (.bool true))) := by decide +kernel
+
+example : AggregatePrimitives.compareManyPointers true slotType slotPointerState
+    (slotPointer true 0) (slotPointer false 32) = .ok (.value (.scalar (.bool false))) := by decide +kernel
+
+example : AggregatePrimitives.compareManyPointers true slotType slotPointerState
+    (slotPointer true 0) (slotPointer false 1) = .error .memoryValidity := by decide +kernel
+
 private def constantBytes : StaticByteSlice.Literal := ⟨[0, 7, 0]⟩
 private def byteState : State := state (constantBytes.allocation 16)
 private def bytePointer : Value := .pointer (.pointer false true StaticByteSlice.byte) ⟨0, 0⟩
