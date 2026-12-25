@@ -1138,7 +1138,13 @@ def parameterMapping (raw signature : Raw) (runtimeCount : Nat)
         pure (count + 1, indices ++ [index])
       | "type" =>
         require (bits.testBit index)
-        let _ ← typeOf 17 (← arg.get "value")
+        let value ← arg.get "value"
+        if value.textAt "kind" == some "comptimeNamespace" then
+          let .object properties := value | none
+          let .object identity ← value.get "identity" | none
+          require (policy == .directCall && properties.length == 2 && identity.length == 3)
+          discard (identityName value)
+        else discard (typeOf 17 value)
         pure (count, indices)
       | "value" =>
         require (policy == .directCall && bits.testBit index)
