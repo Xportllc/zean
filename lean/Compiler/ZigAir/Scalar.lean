@@ -20,8 +20,14 @@ structure EnumDecl where
   tags : List (String × Nat)
   deriving DecidableEq, Repr
 
+/-- Captured nonexhaustive u64 enums with no named tags. Closed enums
+have at least one tag, so this representation retains the distinction. -/
+def EnumDecl.isOpenU64 (decl : EnumDecl) : Bool :=
+  decl.width == 64 && decl.tags.isEmpty
+
 def EnumDecl.hasTag (decl : EnumDecl) (tag : Nat) : Bool :=
-  decl.tags.any (fun entry => entry.2 == tag)
+  if decl.isOpenU64 then decide (tag < 2 ^ 64)
+  else decl.tags.any (fun entry => entry.2 == tag)
 
 inductive Ty where
   | int (signed : Bool) (width : Nat)

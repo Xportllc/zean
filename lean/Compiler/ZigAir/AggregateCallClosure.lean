@@ -213,7 +213,7 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
         (table.elementPointer state number.toNat).map Register.value, state)
   | .checkedEnum decl ref =>
     (do let .scalar (.int false bits value) ← ref.value env | .error .malformed
-        if bits != decl.width || ![8, 32].contains bits then throw .malformed
+        if bits != decl.width || !(decl.isOpenU64 || [8, 32].contains bits) then throw .malformed
         if !decl.hasTag value.toNat then throw (.scalar .safetyPanic)
         pure (.value (.scalar (.enumTag decl value.toNat))), state)
   | .enumToUnsigned decl ref =>

@@ -111,6 +111,23 @@ private def opaqueEnum (raw : Raw) : Option Ty := do
 private def enumText (value : String) : Bool :=
   value.utf8ByteSize ≤ 1024 && value.toList.all (fun char => 32 ≤ char.toNat && char.toNat != 127)
 
+private def openU64Enum (raw : Raw) : Option Ty := do
+  let .object properties := raw | none
+  let .object identity ← raw.get "identity" | none
+  let .object backing ← raw.get "backingType" | none
+  let abi@(.object layout) ← raw.get "layout" | none
+  require (properties.length == 6 && identity.length == 3 && backing.length == 3 && layout.length == 3 &&
+    (← raw.boolAt "nonexhaustive") && (← raw.listAt "fields").isEmpty)
+  let name ← identityName raw
+  let identity ← raw.get "identity"
+  let sourceFile ← identity.textAt "sourceFile"
+  let tagType ← raw.get "backingType"
+  require (tagType.textAt "kind" == some "int" && tagType.textAt "signedness" == some "unsigned" &&
+    tagType.natAt "bits" == some 64 && enumText name && enumText sourceFile)
+  let type := Ty.scalar (.enumeration ⟨name, sourceFile, ← identity.textAt "sourceSha256", 64, []⟩)
+  layoutMatches abi type
+  pure type
+
 private def finiteEnum (raw : Raw) : Option Ty := do
   let .object properties := raw | none
   require (properties.length == 6)
@@ -278,7 +295,7 @@ def typeOf : Nat → Raw → Option Ty
       let ty := Ty.array (← raw.natAt "length") (← typeOf fuel (← raw.get "child"))
       layoutMatches (← raw.get "layout") ty
       pure ty
-    | "enum" => opaqueEnum raw
+    | "enum" => openU64Enum raw <|> opaqueEnum raw
     | "finiteEnum" => finiteEnum raw
     | "taggedUnion" =>
       let .object properties := raw | none

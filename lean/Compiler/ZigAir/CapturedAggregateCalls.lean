@@ -709,11 +709,12 @@ private def operation (earlier : List (Entry loops)) (input : Input)
       (tag == "bit_cast" && (inst.get "type" >>= (·.textAt "kind")) == some "vector") then
     pure (.aggregate (← vectorOperation input inst tag))
   else if tag == "int_cast_safe" &&
-      (inst.get "type" >>= (·.textAt "kind")) == some "finiteEnum" then
+      ((inst.get "type" >>= (·.textAt "kind")) == some "finiteEnum" ||
+        (inst.get "type" >>= (·.textAt "kind")) == some "enum") then
     let .object props := inst | none
     let operand ← inst.get "operand"
     let .scalar (.enumeration decl) ← typeOf 17 (← inst.get "type") | none
-    require (props.length == 5 && [8, 32].contains decl.width &&
+    require (props.length == 5 && (decl.isOpenU64 || [8, 32].contains decl.width) &&
       (← referenceType input.table operand) == .scalar (.int false decl.width))
     pure (.aggregate (.checkedEnum decl (reference (← Captured.reference operand))))
   else if tag == "bit_cast" &&
@@ -721,7 +722,7 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     let .object props := inst | none
     let operand ← inst.get "operand"
     let .scalar (.enumeration decl) ← referenceType input.table operand | none
-    require (props.length == 5 && [8, 32].contains decl.width &&
+    require (props.length == 5 && (decl.isOpenU64 || [8, 32].contains decl.width) &&
       (← typeOf 17 (← inst.get "type")) == .scalar (.int false decl.width))
     pure (.aggregate (.enumToUnsigned decl (reference (← Captured.reference operand))))
   else if tag == "not" && (inst.get "type" >>= typeOf 17) == some (.scalar (.int false 32)) then

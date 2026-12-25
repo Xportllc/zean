@@ -32,7 +32,8 @@ It is not a rule for computing ABI layouts on arbitrary targets. -/
   | .scalar (.int _ 64) => some ⟨8, 8⟩
   | .scalar (.int false 256) => some ⟨32, 16⟩
   | .scalar (.enumeration decl) =>
-    if decl.width = 32 then some ⟨4, 4⟩
+    if decl.isOpenU64 then some ⟨8, 8⟩
+    else if decl.width = 32 then some ⟨4, 4⟩
     else if 1 ≤ decl.width ∧ decl.width ≤ 8 then some ⟨1, 1⟩ else none
   -- Captured ?Instruction, ?usize, ?i64 and ?u256; no general optional ABI rule.
   | .optionalScalar (.enumeration decl) =>
