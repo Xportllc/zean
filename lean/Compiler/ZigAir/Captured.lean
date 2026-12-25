@@ -902,15 +902,20 @@ private def switchArms (type : Scalar.Ty) (inst : Raw) :
   pure decoded
 
 private def enumSwitchCovered (decl : Scalar.EnumDecl) (ranges : List (Int × Int)) : Bool :=
-  decl.tags.all (fun (_, tag) => ranges.contains (Int.ofNat tag, Int.ofNat tag))
+  !decl.isOpenU64 && decl.tags.all (fun (_, tag) => ranges.contains (Int.ofNat tag, Int.ofNat tag))
 
 theorem enum_switch_has_arm (decl : Scalar.EnumDecl) (ranges : List (Int × Int)) (tag : Nat)
     (coverage : enumSwitchCovered decl ranges = true) (valid : decl.hasTag tag = true) :
     (Int.ofNat tag, Int.ofNat tag) ∈ ranges := by
-  obtain ⟨⟨label, value⟩, member, same⟩ := List.any_eq_true.mp valid
+  have checks := Bool.and_eq_true_iff.mp coverage
+  have closed : decl.isOpenU64 = false := by
+    cases typed : decl.isOpenU64 <;> simp_all
+  have named : decl.tags.any (fun entry => entry.2 == tag) = true := by
+    simpa [Scalar.EnumDecl.hasTag,closed] using valid
+  obtain ⟨⟨label, value⟩, member, same⟩ := List.any_eq_true.mp named
   simp only [beq_iff_eq] at same
   subst value
-  exact List.contains_iff_mem.mp (List.all_eq_true.mp coverage (label, tag) member)
+  exact List.contains_iff_mem.mp (List.all_eq_true.mp checks.2 (label, tag) member)
 
 /-- An error arm may use its own structure while all outer continuations
 remain out of scope. Its only exits cross the ordinary return/fault boundary. -/
