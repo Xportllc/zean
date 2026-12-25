@@ -287,10 +287,16 @@ private def byteCastOrPointerComparison (input : Input) (inst : Raw) (tag : Stri
   let .object properties := inst | none
   if tag == "bit_cast" then
     let operand ← inst.get "operand"
-    require (properties.length == 5 &&
-      (← referenceType input.table operand) == .array 4 (.scalar (.int false 8)) &&
-      (← typeOf 17 (← inst.get "type")) == .scalar (.int false 32))
-    pure (.bytesToU32 (reference (← Captured.reference operand)))
+    require (properties.length == 5)
+    let source ← referenceType input.table operand
+    let result ← typeOf 17 (← inst.get "type")
+    let value := reference (← Captured.reference operand)
+    match source, result with
+    | .array 4 (.scalar (.int false 8)), .scalar (.int false 32) => pure (.bytesToU32 value)
+    | .pointer _ true child, .scalar (.int false 64) =>
+      require child.layout.isSome
+      pure (.manyPointerAddress child value)
+    | _, _ => none
   else
     require (["cmp_eq", "cmp_neq"].contains tag && properties.length == 6 &&
       (← typeOf 17 (← inst.get "type")) == .scalar .bool)

@@ -247,6 +247,12 @@ example : AggregatePrimitives.compareManyPointers true slotType slotPointerState
 example : AggregatePrimitives.compareManyPointers true slotType slotPointerState
     (slotPointer true 0) (slotPointer false 1) = .error .memoryValidity := by decide +kernel
 
+example : AggregatePrimitives.manyPointerAddress slotType slotPointerState
+    (slotPointer false 32) = .ok (.value (.scalar (.int false 64 48))) := by decide +kernel
+
+example : AggregatePrimitives.manyPointerAddress slotType slotPointerState
+    (slotPointer false 33) = .error .memoryValidity := by decide +kernel
+
 private def constantBytes : StaticByteSlice.Literal := ⟨[0, 7, 0]⟩
 private def byteState : State := state (constantBytes.allocation 16)
 private def bytePointer : Value := .pointer (.pointer false true StaticByteSlice.byte) ⟨0, 0⟩

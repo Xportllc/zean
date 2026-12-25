@@ -181,6 +181,16 @@ def compareManyPointers (equal : Bool) (child : Ty) (state : State) (left right 
   let same := leftAllocation.base + lhs.offset == rightAllocation.base + rhs.offset
   pure (.value (.scalar (.bool (same == equal))))
 
+/-- Read a many-item pointer's modeled address as a u64. An address integer
+carries no pointer provenance and is never used to reconstruct a pointer. -/
+def manyPointerAddress (child : Ty) (state : State) (value : Value) : Except Fault Register := do
+  let .pointer (.pointer _ true actual) address := value | .error .malformed
+  if actual ≠ child then throw .malformed
+  let some layout := child.layout | .error .unsupported
+  let allocation ← access state address ⟨0, layout.alignment⟩ false
+  if allocation.type == StaticEmptySlice.storageType then throw .unsupported
+  pure (.value (.scalar (.int false 64 (allocation.base + address.offset))))
+
 /-- The byte comparison used by the captured equality helper. -/
 def compareBytePointers (equal : Bool) (state : State) (left right : Value) : Except Fault Register :=
   compareManyPointers equal (.scalar (.int false 8)) state left right

@@ -59,6 +59,7 @@ inductive Prim where
   | bytesToU32 (operand : Ref)
   | compareBytePointers (equal : Bool) (left right : Ref)
   | compareManyPointers (equal : Bool) (child : Ty) (left right : Ref)
+  | manyPointerAddress (child : Ty) (source : Ref)
   | comparePackedWord (equal : Bool) (owner : Ty) (left right : Ref)
   | wordArrayInit (elements : List Ref)
   | wordArrayElement (array index : Ref)
@@ -232,6 +233,8 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     ((do AggregatePrimitives.compareBytePointers equal state (← lhs.value env) (← rhs.value env)), state)
   | .compareManyPointers equal child lhs rhs =>
     ((do AggregatePrimitives.compareManyPointers equal child state (← lhs.value env) (← rhs.value env)), state)
+  | .manyPointerAddress child source =>
+    (source.value env >>= AggregatePrimitives.manyPointerAddress child state, state)
   | .comparePackedWord equal owner lhs rhs =>
     ((do AggregatePrimitives.comparePackedWord equal owner (← lhs.eval env) (← rhs.eval env)), state)
   | .wordArrayInit elements =>
