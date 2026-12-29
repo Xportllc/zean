@@ -42,6 +42,8 @@ inductive Prim where
   | unionInit (type : Ty) (tag : Nat) (payload : Ref)
   | getUnionTag (value : Ref)
   | unionField (value : Ref) (tag : Nat)
+  | setNestedUnionTag (pointer tag : Ref)
+  | nestedUnionFieldPointer (owner : Ref) (tag : Nat)
   | setUnionTag (pointer tag : Ref)
   | unionFieldPointer (owner : Ref) (tag : Nat)
   | wrapOptionalRecord (type : Ty) (payload : Ref)
@@ -160,6 +162,8 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
         TaggedUnion.memberPointer owner tag child 0 offset
       | .unionMemberPointer owner tag selected base =>
         TaggedUnion.memberPointer owner tag selected base offset
+      | .nestedUnionPointer owner outer inner selected base =>
+        TaggedUnion.nestedField owner outer inner selected base offset
       | _ => OptionalRecordAir.fieldPointer state target offset
     (result, state)
   | .local (.primitive (.memory (.testError success ref))) =>
@@ -183,6 +187,12 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     (value.value env >>= (TaggedUnion.project · tag), state)
   | .unionFieldPointer owner tag =>
     (owner.value env >>= (TaggedUnion.payloadPointer state · tag), state)
+  | .nestedUnionFieldPointer owner tag =>
+    (owner.eval env >>= (TaggedUnion.nestedPointer state · tag), state)
+  | .setNestedUnionTag pointer tag =>
+    match (do TaggedUnion.setNestedTag state (← pointer.eval env) (← tag.value env)) with
+    | .ok after => (.ok (.value (.scalar .unit)), after)
+    | .error fault => (.error fault, state)
   | .setUnionTag pointer tag =>
     match (do TaggedUnion.setTag state (← pointer.value env) (← tag.value env)) with
     | .ok after => (.ok (.value (.scalar .unit)), after)

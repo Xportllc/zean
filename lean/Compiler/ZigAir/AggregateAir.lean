@@ -35,6 +35,9 @@ inductive Register where
   the selected alternative. Ordinary memory primitives cannot reinterpret it. -/
   | unionPayloadPointer (owner : Value) (tag : Nat)
   | unionMemberPointer (owner : Value) (tag : Nat) (selected : Ty) (offset : Nat)
+  /-- A subobject of the payload of a union nested directly in another
+  alternative. Both discriminants must be rechecked on dereference. -/
+  | nestedUnionPointer (owner : Value) (outer inner : Nat) (selected : Ty) (offset : Nat)
   /-- A declared subobject of an optional record or aggregate error union.
   The owner and relative offset allow the active variant to be rechecked. -/
   | objectPayloadPointer (owner : Value) (selected : Ty) (offset : Nat)
@@ -56,6 +59,11 @@ def unionMemberPointerType (owner : Value) (tag : Nat) (selected : Ty) (offset :
   let .pointer writable false child ← unionPointerType owner tag | none
   if acceptsView child offset selected then some (.pointer writable false selected) else none
 
+def nestedUnionPointerType (owner : Value) (outer inner : Nat) (selected : Ty) (offset : Nat) : Option Ty := do
+  let .pointer writable false child ← unionPointerType owner outer | none
+  let payload ← child.unionPayload inner
+  if acceptsView payload offset selected then some (.pointer writable false selected) else none
+
 def objectPayloadPointerType (owner : Value) (selected : Ty) (offset : Nat) : Option Ty := do
   let .pointer (.pointer writable false ownerType) _ := owner | none
   let child ← match ownerType with
@@ -75,6 +83,8 @@ def Register.type : Register → Ty
   | .unionPayloadPointer owner tag => (unionPointerType owner tag).getD (.scalar .unit)
   | .unionMemberPointer owner tag selected offset =>
     (unionMemberPointerType owner tag selected offset).getD (.scalar .unit)
+  | .nestedUnionPointer owner outer inner selected offset =>
+    (nestedUnionPointerType owner outer inner selected offset).getD (.scalar .unit)
   | .objectPayloadPointer owner selected offset =>
     (objectPayloadPointerType owner selected offset).getD (.scalar .unit)
 
@@ -89,6 +99,8 @@ def Register.valid : Register → Bool
   | .unionPayloadPointer owner tag => (unionPointerType owner tag).isSome
   | .unionMemberPointer owner tag selected offset =>
     (unionMemberPointerType owner tag selected offset).isSome
+  | .nestedUnionPointer owner outer inner selected offset =>
+    (nestedUnionPointerType owner outer inner selected offset).isSome
   | .objectPayloadPointer owner selected offset => (objectPayloadPointerType owner selected offset).isSome
 
 def Register.hasType (value : Register) (type : Ty) : Bool :=

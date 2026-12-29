@@ -127,6 +127,17 @@ private def trapBody (input : Input) : Option (AggregateCallClosure.Code loops) 
   pure (.bind (← trap.natAt "index") (.scalar .unit) (.local (.primitive .unreachable))
     (.ret (.constant (.value (.scalar .unit)))))
 
+/-- Distinguish projections from a union alternative from ordinary
+pointers into a struct, even when both have the same pointee type. -/
+private def projectedUnion (input : Input) (ref : Raw) : Bool := Id.run do
+  let some (.local id) := Captured.reference ref | return false
+  let some inst := input.table[id]? | return false
+  let some tag := inst.textAt "tag" | return false
+  unless tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_" do return false
+  let some base := inst.get "operand" | return false
+  let some (.pointer _ false (.taggedUnion ..)) := referenceType input.table base | return false
+  return true
+
 private def unionOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   let result ← typeOf 17 (← inst.get "type")
@@ -136,8 +147,9 @@ private def unionOperation (input : Input) (inst : Raw) (tag : String) :
     let .pointer true false (.taggedUnion _ layout _) ← referenceType input.table pointer | none
     require (result == .scalar .unit &&
       (← referenceType input.table newTag) == .scalar (.enumeration layout.tag))
-    pure (.setUnionTag (reference (← Captured.reference pointer))
-      (reference (← Captured.reference newTag)))
+    let ptr := reference (← Captured.reference pointer)
+    let value := reference (← Captured.reference newTag)
+    pure (if projectedUnion input pointer then .setNestedUnionTag ptr value else .setUnionTag ptr value)
   else
     let operand ← inst.get "operand"
     let source ← referenceType input.table operand
@@ -154,7 +166,7 @@ private def unionOperation (input : Input) (inst : Raw) (tag : String) :
         let (value, field) ← alternatives[index]?
         require (tag == "struct_field_ptr" || tag == "struct_field_ptr_index_" ++ toString index)
         require (result == .pointer writable false field.type)
-        pure (.unionFieldPointer ref value)
+        pure (if projectedUnion input operand then .nestedUnionFieldPointer ref value else .unionFieldPointer ref value)
       else
         let .taggedUnion _ _ alternatives := if constructing then result else source | none
         let (value, field) ← alternatives[index]?

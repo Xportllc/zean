@@ -109,4 +109,28 @@ example :
       (Except.ok true : Except Fault Bool) := by
   decide +kernel
 
+private def envelope : Ty := .taggedUnion "fixture.Envelope"
+  ⟨⟨16,4⟩,recordTag,12,0,12⟩ [(3,.object recordChoice),(201,.scalar .unit)]
+
+set_option maxHeartbeats 1200000 in
+example :
+    (do let initial : State := ⟨[(0,⟨16,envelope,[],true,false⟩)],1,32⟩
+        let owner := Value.pointer (.pointer true false envelope) ⟨0,0⟩
+        let started ← TaggedUnion.setTag initial owner (.scalar (.enumTag recordTag 3))
+        let outer ← TaggedUnion.payloadPointer started owner 3
+        let tagged ← TaggedUnion.setNestedTag started outer (.scalar (.enumTag recordTag 3))
+        let inner ← TaggedUnion.nestedPointer tagged outer 3
+        let first ← TaggedUnion.nestedField owner 3 3 pair 0 0
+        let second ← TaggedUnion.nestedField owner 3 3 pair 0 4
+        let partialState ← TaggedUnion.store tagged first (.value value)
+        let missing := TaggedUnion.load partialState second
+        let complete ← TaggedUnion.store partialState second (.value (.scalar (.int false 32 17)))
+        let firstAfter ← TaggedUnion.load complete first
+        let secondAfter ← TaggedUnion.load complete second
+        let wrong := TaggedUnion.load tagged (.nestedUnionPointer owner 3 201 (.scalar .unit) 0)
+        pure (inner == .nestedUnionPointer owner 3 3 pair 0 && decide (missing = .error .uninitialized) &&
+          firstAfter == .value value && secondAfter == .value (.scalar (.int false 32 17)) &&
+          decide (wrong = .error (.scalar .illegalBehavior)))) = (Except.ok true : Except Fault Bool) := by
+  decide +kernel
+
 end Compiler.Tests.ZigAir.TaggedUnionTests

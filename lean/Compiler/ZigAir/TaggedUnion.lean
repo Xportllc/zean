@@ -97,10 +97,70 @@ private def storeMember (state : State) (owner : Value) (expected : Nat) (select
   let contents ← toObject child updated true
   Memory.store state owner (.taggedUnion identity layout alternatives tag (some contents))
 
+/-- A tag-only write through the outer payload pointer. The inner
+storage can be absent before this instruction. Reinterpretation of
+already initialized payloads remains unsupported. -/
+def nestedTagValue (state : State) (owner : Value) (outer : Nat) (tagValue : Value) :
+    Except Fault Value := do
+  let some (.pointer true false child@(.taggedUnion name abi variants)) :=
+    unionPointerType owner outer | .error .readOnly
+  let .scalar (.enumTag decl tag) := tagValue | .error .malformed
+  if decl ≠ abi.tag then throw .malformed
+  let some target := child.unionPayload tag | .error .malformed
+  let old@(.taggedUnion _ _ _ active prior) ← Memory.load state owner | .error .malformed
+  if active ≠ outer then throw (.scalar .illegalBehavior)
+  let keep ← match prior with
+    | none => pure none
+    | some (.leaf (.taggedUnion _ _ _ previous payload)) =>
+      if child.unionPayload previous == some target then pure payload
+      else if payload.isNone || child.unionPayload previous == some (.scalar .unit) then pure none
+      else throw .unsupported
+    | _ => throw .malformed
+  init old.type outer (.value (.taggedUnion name abi variants tag keep))
+
+def setNestedTag (state : State) (pointer : Register) (tag : Value) : Except Fault State := do
+  let .unionPayloadPointer owner outer := pointer | .error .malformed
+  Memory.store state owner (← nestedTagValue state owner outer tag)
+
+def nestedPointer (state : State) (pointer : Register) (inner : Nat) : Except Fault Register := do
+  let .unionPayloadPointer owner outer := pointer | .error .malformed
+  let .value nested ← Memory.load state owner >>= (project · outer) | .error .malformed
+  let some child := nested.type.unionPayload inner | .error .malformed
+  if (nestedUnionPointerType owner outer inner child 0).isNone then throw .malformed
+  pure (.nestedUnionPointer owner outer inner child 0)
+
+def nestedField (owner : Value) (outer inner : Nat) (parent : Ty) (base offset : Nat) :
+    Except Fault Register := do
+  let some field := fieldType parent offset | .error .unsupported
+  if (nestedUnionPointerType owner outer inner field (base+offset)).isNone then throw .unsupported
+  pure (.nestedUnionPointer owner outer inner field (base+offset))
+
+def nestedValue (state : State) (owner : Value) (outer inner : Nat) (selected : Ty)
+    (offset : Nat) (value : Register) : Except Fault Value := do
+  let some (.pointer true false _) := nestedUnionPointerType owner outer inner selected offset
+    | .error .readOnly
+  let previous ← Memory.load state owner
+  let .value nested@(.taggedUnion name abi variants active payload) ← project previous outer
+    | .error .malformed
+  if active ≠ inner then throw (.scalar .illegalBehavior)
+  let some child := nested.type.unionPayload inner | .error .malformed
+  let updated ← if offset == 0 && child == selected then pure value
+    else updateSelected (fromObject child (payload.getD .uninitialized)) selected offset value
+  let contents ← toObject child updated true
+  init previous.type outer (.value (.taggedUnion name abi variants active (some contents)))
+
+def loadNested (state : State) (owner : Value) (outer inner : Nat) (selected : Ty)
+    (offset : Nat) : Except Fault Register := do
+  if (nestedUnionPointerType owner outer inner selected offset).isNone then throw .malformed
+  let .value nested ← Memory.load state owner >>= (project · outer) | .error .malformed
+  let payload ← project nested inner
+  if offset == 0 && payload.type == selected then pure payload else loadSelected payload selected offset
+
 def load (state : State) (pointer : Register) : Except Fault Register :=
   match pointer with
   | .unionPayloadPointer owner tag => Memory.load state owner >>= (project · tag)
   | .unionMemberPointer owner tag selected offset => loadMember state owner tag selected offset
+  | .nestedUnionPointer owner outer inner selected offset => loadNested state owner outer inner selected offset
   | .value pointer => AggregateAir.load state pointer
   | _ => .error .unsupported
 
@@ -108,6 +168,8 @@ def store (state : State) (pointer payload : Register) : Except Fault State :=
   match pointer with
   | .unionPayloadPointer owner tag => storePayload state owner tag payload
   | .unionMemberPointer owner tag selected offset => storeMember state owner tag selected offset payload
+  | .nestedUnionPointer owner outer inner selected offset =>
+    nestedValue state owner outer inner selected offset payload >>= Memory.store state owner
   | .value pointer => AggregateAir.store state pointer payload
   | _ => .error .unsupported
 
