@@ -156,7 +156,8 @@ def store (state : State) (pointer : Value) (value : Register) : Except Fault St
   | .value value => Memory.store state pointer value
   | .emptyBytes => .error .unsupported
   | .bytes _ | .words _ | .byteVector _ | .maskVector _ => .error .unsupported
-  | .unionPayloadPointer .. | .unionMemberPointer .. | .objectPayloadPointer .. => .error .unsupported
+  | .unionPayloadPointer .. | .unionMemberPointer .. | .nestedUnionPointer ..
+  | .objectPayloadPointer .. => .error .unsupported
   | .aggregate type cells =>
     let .pointer (.pointer writable _ child) address := pointer | .error .malformed
     if !writable then .error .readOnly else
