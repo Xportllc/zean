@@ -133,4 +133,22 @@ example :
           decide (wrong = .error (.scalar .illegalBehavior)))) = (Except.ok true : Except Fault Bool) := by
   decide +kernel
 
+private def byteArray : Ty := .array 4 (.scalar (.int false 8))
+private def withArray : Ty := .aggregate "fixture.WithArray" ⟨8,4⟩
+  [(0,.scalar (.int false 32)), (4,.object byteArray)]
+private def sparse : Cells := [(0,value),(6,.scalar (.int false 8 37))]
+
+example : AggregateObject.toObject withArray (.aggregate withArray sparse) =
+    .error .uninitialized := by decide +kernel
+
+example :
+    (do let obj ← AggregateObject.toObject withArray (.aggregate withArray sparse) true
+        pure (obj.hasType withArray && AggregateObject.fromObject withArray obj ==
+          .aggregate withArray sparse)) = (Except.ok true : Except Fault Bool) := by decide +kernel
+
+example : (ObjectValue.fields [(4,.leaf (.scalar (.int false 8 37)))]).hasType byteArray =
+    false := by decide +kernel
+
+example : (ObjectValue.fields [(0,.leaf value)]).hasType byteArray = false := by decide +kernel
+
 end Compiler.Tests.ZigAir.TaggedUnionTests

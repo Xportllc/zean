@@ -18,6 +18,14 @@ def readObject (owner : Ty) (cells : Cells) (allowMissing : Bool) : Nat → Ty �
       let members ← fields.mapM fun (base, field) => do
         pure (base, ← readObject owner cells allowMissing fuel field.type (offset + base))
       pure (.fields members)
+    | .array length (.scalar (.int false 8)) => do
+      -- Snapshot only the initialized bytes, including when the source
+      -- is a field within a larger record. No extent-sized traversal.
+      if !acceptsView owner offset type then throw .unsupported
+      let snapshot := subobjectCells cells offset length
+      if !snapshot.valid type then throw .malformed
+      if !allowMissing && snapshot.length != length then throw .uninitialized
+      pure (.fields (snapshot.map fun (i,v) => (i,.leaf v)))
     | _ =>
       match cells.read owner offset type with
       | .error .uninitialized =>

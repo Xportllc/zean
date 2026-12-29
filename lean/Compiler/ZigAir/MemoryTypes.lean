@@ -165,6 +165,14 @@ def Value.type : Value → Ty
   | .optionalObject child layout _ => .optionalObject child layout
   | .taggedUnion identity layout alternatives _ _ => .taggedUnion identity layout alternatives
 
+/-- A byte array embedded in an object keeps a sparse set of indexed
+leaves. Neither the declared extent nor padding creates missing bytes. -/
+private def byteFieldsTyped (length : Nat) (values : List (Nat × ObjectValue)) : Bool :=
+  values.all (fun (i, value) => decide (i < length) && match value with
+    | .leaf (.scalar byte@(.int false 8 _)) => byte.valid
+    | _ => false) &&
+  decide (values.Pairwise (fun a b => a.1 ≠ b.1))
+
 mutual
 def Value.valid : Value → Bool
   | .scalar value => value.valid
@@ -199,6 +207,7 @@ termination_by structural value => value
 
 def ObjectValue.hasType : ObjectValue → Ty → Bool
   | .leaf value, type => decide (value.type = type) && value.valid
+  | .fields values, .array length (.scalar (.int false 8)) => byteFieldsTyped length values
   | .fields values, .aggregate _ layout fields =>
     Ty.aggregateValid layout fields && objectFieldsTyped values fields
   | .uninitialized, .aggregate _ layout fields => Ty.aggregateValid layout fields
