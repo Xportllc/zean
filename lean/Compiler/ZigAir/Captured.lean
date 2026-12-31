@@ -1062,15 +1062,20 @@ def bodyWithReturnSlot (lift : Prim → P) (operation : Raw → Option P) (loops
         let owner ← table[← left.natAt "index"]?
         let ownerType ← typeOf 17 (← owner.get "type")
         let byte := Ty.scalar (.int false 8)
+        -- Aggregate transport lowers the second bind to AggregateAir.load.
+        -- Keep the original slice bound on the first bind.
+        let element ← typeOf 17 (← inst.get "type")
         let writable ← match tag, ownerType with
-          | "slice_elem_val", .slice writable child => do require (child == byte); pure writable
-          | "ptr_elem_val", .pointer writable true child => do require (child == byte); pure writable
+          | "slice_elem_val", .slice writable child => do
+            require (child == element && (child == byte || (aggregateTry &&
+              match child with | .aggregate .. => true | _ => false)))
+            pure writable
+          | "ptr_elem_val", .pointer writable true child => do require (child == byte && element == byte); pure writable
           | _, _ => none
-        require ((← typeOf 17 (← inst.get "type")) == byte)
         let temporary := table.length + guards.length + id
         let pointer := if tag == "slice_elem_val" then Prim.sliceElementPointer else Prim.elementPointer
-        pure (.bind temporary (.pointer writable false byte) (lift (← binary inst pointer))
-          (.bind id byte (lift (.load (.local temporary)))
+        pure (.bind temporary (.pointer writable false element) (lift (← binary inst pointer))
+          (.bind id element (lift (.load (.local temporary)))
             (← bodyWithReturnSlot lift operation loops aggregateTry table guards returnSlot fuel tail)))
       | "memcpy" | "memmove" => do
         let guard ← copyLengthCheck table inst

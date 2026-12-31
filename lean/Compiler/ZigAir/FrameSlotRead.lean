@@ -37,16 +37,44 @@ def cast (state : State) (frame : Ty) (source : Value) : Except Fault Value := d
 def fieldPointer (state : State) (source : Value) (offset : Nat) : Except Fault Value := do
   match Memory.fieldPointer state source offset with
   | .error .unsupported =>
-    let .pointer (.pointer false false frame) base := source | .error .unsupported
+    let .pointer (.pointer writable false frame) base := source | .error .unsupported
     if !isFrame frame then throw .unsupported
     let some child := fieldType frame offset | .error .unsupported
-    let allocation ← access state base ⟨128, 16⟩ false
+    let allocation ← access state base ⟨128, 16⟩ writable
     let slot := match allocation.type with
       | .array _ element => element
       | other => other
     if !isSlot slot || !acceptsView allocation.type base.offset slot then throw .unsupported
-    pure (.pointer (.pointer false false child) { base with offset := base.offset + offset })
+    pure (.pointer (.pointer writable false child) { base with offset := base.offset + offset })
   | result => result
+
+/-- A field store through a writable byte-backed frame. Recheck the complete
+projection, including slot extent, before encoding any bytes. -/
+def storeField (state : State) (source field : Value) (offset : Nat) (value : Register) :
+    Except Fault State := do
+  let .pointer (.pointer true false frame) base := source | .error .readOnly
+  if !isFrame frame then throw .unsupported
+  let backing ← access state base ⟨128, 16⟩ true
+  let slot := match backing.type with
+    | .array _ element => element
+    | other => other
+  if !isSlot slot || !acceptsView backing.type base.offset slot then throw .unsupported
+  let expected ← fieldPointer state source offset
+  if field != expected then throw .malformed
+  let .pointer (.pointer true false child) address := field | .error .readOnly
+  let data ← match child, value with
+    | .scalar (.enumeration decl), .value (.scalar (.enumTag actual tag)) => do
+      if actual != decl || !decl.hasTag tag || tag ≥ 256 then throw .memoryValidity
+      pure [BitVec.ofNat 8 tag]
+    | .scalar (.int false bits), .value (.scalar (.int false width number)) => do
+      if bits != width || ![8, 32].contains width || !(Scalar.Ty.int false width).contains number then
+        throw .malformed
+      pure (ContextSlot.littleEndian width number.toNat)
+    | .array 100 element, .bytes bytes => do
+      if element != byte || bytes.length != 100 then throw .malformed
+      pure bytes
+    | _, _ => .error .unsupported
+  ContextSlot.writeBytes address data 0 state
 
 /-- Check the original projection before reading the scalar bytes.
 Invalid enum tags and undefined bytes remain modeled faults. -/

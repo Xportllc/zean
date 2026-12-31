@@ -569,6 +569,37 @@ private def frameReadProjection (table : List Raw) (inst : Raw) : Option FieldPr
     (← typeOf 17 (← inst.get "type")) == .pointer false false child)
   pure field
 
+-- Restrict the overlay write path to field pointers projected from a
+-- returned mutable frame. Ordinary typed stack records keep ordinary stores.
+private def frameWriteProjection (table : List Raw) (inst : Raw) : Option FieldProjection := do
+  let field ← fieldProjection table inst
+  let .local base ← pure field.reference | none
+  require (field.writable && !field.many && FrameSlotRead.isFrame field.owner &&
+    (← table[base]?).textAt "tag" == some "call")
+  let child ← typeOf 17 field.declared
+  require (fieldType field.owner field.offset == some child &&
+    (← typeOf 17 (← inst.get "type")) == .pointer true false child)
+  pure field
+
+private def frameWriteOperation (input : Input) (inst : Raw) (tag : String) :
+    Option AggregateCallClosure.Prim := do
+  if tag == "store_safe" || tag == "store" then
+    let .local fieldId ← Captured.reference (← inst.get "lhs") | none
+    let field ← frameWriteProjection input.table (← input.table[fieldId]?)
+    let source ← inst.get "rhs"
+    let type ← typeOf 17 field.declared
+    require ((← referenceType input.table source) == type &&
+      (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+    let operand ← match type with
+      | .scalar _ => do pure (.inl (reference (← Captured.reference source)))
+      | .array 100 _ => do pure (.inr (← byteArrayLiteral source type))
+      | _ => none
+    pure (.frameSlotStore (reference field.reference) (.local fieldId) field.offset operand)
+  else
+    require (tag == "struct_field_ptr" || tag.startsWith "struct_field_ptr_index_")
+    let field ← frameWriteProjection input.table inst
+    pure (.frameSlotReadField (reference field.reference) field.offset)
+
 private def frameReadOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   if tag == "ptr_cast" then
@@ -679,6 +710,8 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     else pure (.aggregate (.invokeWithConstants target arguments))
   else if let some context := contextOperation input inst tag then
     pure (.aggregate context)
+  else if let some frame := frameWriteOperation input inst tag then
+    pure (.aggregate frame)
   else if let some frame := frameReadOperation input inst tag then
     pure (.aggregate frame)
   else if (tag == "store" || tag == "store_safe") &&
