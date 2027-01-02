@@ -201,6 +201,50 @@ private def errorNames (raw : Raw) : Option (List String) := do
     name.toList.all (fun char => 32 ≤ char.toNat && char.toNat != 127)) && decide names.Nodup)
   pure names
 
+private def tuplePrefix := "mixedWordTuple:"
+
+def unsignedWord (raw : Raw) : Option Unit := do
+  let .object keys := raw | none
+  require (keys.length == 3 && (← raw.textAt "kind") == "int" &&
+    (← raw.natAt "bits") == 64 && (← raw.textAt "signedness") == "unsigned")
+
+def wordLiteral (raw : Raw) : Option Nat := do
+  let .object keys := raw | none
+  require (keys.length == 3 && (← raw.textAt "kind") == "constant")
+  unsignedWord (← raw.get "type")
+  let value ← raw.natAt "value"
+  require (value < 2^64)
+  pure value
+
+/-- Logical positions and fixed values determine identity. Only runtime
+words occupy storage. Validate offsets independently of the exporter. -/
+private def mixedWordType (raw : Raw) : Option Ty := do
+  let .object keys := raw | none
+  let abi ← raw.get "layout"
+  let .object layoutKeys := abi | none
+  let fields ← raw.listAt "fields"
+  require (keys.length == 3 && layoutKeys.length == 3 &&
+    (← abi.textAt "kind") == "abi" && (← abi.natAt "alignment") == 8 &&
+    2 ≤ fields.length && fields.length ≤ 64)
+  let mut name := tuplePrefix
+  let mut stored : List (Nat × Field) := []
+  for (field, i) in fields.zipIdx do
+    let .object props := field | none
+    require (props.length == 3 && (← field.natAt "index") == i)
+    unsignedWord (← field.get "type")
+    if let some fixed := field.get "constant" then
+      let value ← wordLiteral fixed
+      name := name ++ toString value ++ ";"
+    else
+      let offset ← field.natAt "offset"
+      require (offset == 8 * stored.length)
+      stored := (offset, .scalar (.int false 64)) :: stored
+      name := name ++ "r;"
+  require (!stored.isEmpty && stored.length < fields.length)
+  let ty := Ty.aggregate name ⟨8 * stored.length, 8⟩ stored.reverse
+  layoutMatches abi ty
+  pure ty
+
 def typeOf : Nat → Raw → Option Ty
   | 0, _ => none
   | fuel + 1, raw => do
@@ -322,11 +366,13 @@ def typeOf : Nat → Raw → Option Ty
       let type := Ty.taggedUnion nominal layout alternatives
       layoutMatches abi type
       pure type
+    | "mixedWordTuple" => mixedWordType raw
     | "struct" =>
       let container ← raw.textAt "containerLayout"
       require (["auto", "extern", "packed"].contains container)
       let identity ← raw.get "identity"
       let name ← identity.textAt "name"
+      require (!name.startsWith tuplePrefix)
       require (!name.isEmpty && !(← identity.textAt "sourceFile").isEmpty &&
         (← identity.textAt "sourceSha256").length == 64)
       let rawLayout ← raw.get "layout"

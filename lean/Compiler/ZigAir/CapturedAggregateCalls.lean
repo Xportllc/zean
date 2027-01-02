@@ -211,9 +211,39 @@ private def optionalRecordOperation (input : Input) (inst : Raw) (tag : String) 
       pure (.optionalRecordPresent (tag == "is_non_null_ptr") true ref)
   | _ => none
 
+/-- Check all operands before erasing the storage-free logical positions. -/
+def mixedWordInit (table : List Raw) (inst : Raw) : Option AggregateCallClosure.Prim := do
+  let raw ← inst.get "type"
+  require ((← inst.textAt "tag") == "aggregate_init" && (← inst.boolAt "payloadVisited") &&
+    (inst.get "unsupportedPayload").isNone && (← raw.textAt "kind") == "mixedWordTuple")
+  let index ← inst.natAt "index"
+  let result ← typeOf 17 raw
+  let fields ← raw.listAt "fields"
+  let elements ← inst.listAt "elements"
+  require (fields.length == elements.length)
+  let operands ← (fields.zip elements).mapM fun (field, element) => do
+    if let some fixed := field.get "constant" then
+      require (fixed.equal 16 element)
+      pure none
+    else
+      if (← element.textAt "kind") == "instruction" then
+        let .object props := element | none
+        let id ← element.natAt "index"
+        require (props.length == 2 && id < index)
+        let source ← table[id]?
+        require ((← source.natAt "index") == id && (← source.boolAt "payloadVisited"))
+        unsignedWord (← source.get "type")
+      else
+        let _ ← wordLiteral element
+      require ((← referenceType table element) == .scalar (.int false 64))
+      pure (some (← field.natAt "offset", reference (← Captured.reference element)))
+  pure (.recordInit result (operands.filterMap id))
+
 private def recordOperation (input : Input) (inst : Raw) (tag : String) :
     Option AggregateCallClosure.Prim := do
   let resultRaw ← inst.get "type"
+  if tag == "aggregate_init" && resultRaw.textAt "kind" == some "mixedWordTuple" then
+    return ← mixedWordInit input.table inst
   let result ← typeOf 17 resultRaw
   if tag == "aggregate_init" then
     let .aggregate .. := result | none
