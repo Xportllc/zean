@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 -/
 import Compiler.ZigAir.AggregateCallClosure
+import Compiler.ZigAir.TerminalSafety
 import Compiler.ZigAir.CapturedCallMachine
 
 /-! Decode a finite, acyclic closure of captured aggregate helpers. This
@@ -915,7 +916,10 @@ def resolveExternPointees (records : List Raw) (typeWitnesses : List Raw := []) 
     (fun layouts raw => collectExternLayouts 128 raw layouts) []
   records.mapM (linkExternLayouts layouts 128)
 
-private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization) :
+abbrev TerminalTable := List (TerminalSafety.Site × Raw)
+
+private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optimization)
+    (terminals : TerminalTable := []) :
     Option (List (AggregateCallClosure.Function loops)) := do
   let entries ← records.foldlM (init := []) fun (earlier : List (Entry loops)) raw => do
     let identity ← readIdentity raw
@@ -933,7 +937,17 @@ private def decodeWith (loops : Bool) (records : List Raw) (optimization : Optim
       | type => if AggregateAir.aggregateType type then some type else none
     let body ← if traps then trapBody input else do
       let spills := input.table.filterMap (payloadPointerSpill input)
-      let decoded ← bodyWithReturnSlot DecodedPrim.memory (operation earlier input spills arrayArgument)
+      let ordinary := operation earlier input spills arrayArgument
+      let decodeOp := fun (inst : Raw) => do
+        let index ← inst.natAt "index"
+        match terminals.filter (fun t => t.1.caller == identity && t.1.index == index) with
+        | [] => ordinary inst
+        | [(site, target)] =>
+          require (Raw.equal 128 inst (← (← raw.listAt "instructions")[index]?))
+          let d ← TerminalSafety.decode site raw target
+          pure (.aggregate (.terminal d.site.arguments))
+        | _ => none
+      let decoded ← bodyWithReturnSlot DecodedPrim.memory decodeOp
         loops true input.table input.guards slot 1024 input.root
       if slots.length ≤ 1 then pure (transport [] 0 decoded) else do
         -- All ret_ptr instructions in a call refer to one caller-owned ABI slot.
@@ -954,5 +968,29 @@ def decode (records : List Raw) (optimization : Optimization := .releaseSafe) :
 def decodeLooping (records : List Raw) (optimization : Optimization := .releaseSafe) :
     Option (List (AggregateCallClosure.Function true)) := do
   decodeWith true (← resolveExternPointees records) optimization
+
+private def terminalIds : AggregateCallClosure.Code true → List Nat
+  | .bind id _ (.terminal _) k => id :: terminalIds k
+  | .bind _ _ _ k => terminalIds k
+  | .branch _ a b | .block _ _ a b => terminalIds a ++ terminalIds b
+  | .loop _ _ body => terminalIds body
+  | .jump .. | .ret .. | .repeat .. => []
+
+/-- Explicitly authorized endpoints only. Compare the emitted instructions
+with the complete inventory so that a skipped site cannot silently pass. -/
+def decodeTerminals (records : List Raw) (terminals : TerminalTable) :
+    Option (List (AggregateCallClosure.Function true)) := do
+  let linked ← resolveExternPointees records
+  let functions ← decodeWith true linked .releaseSafe terminals
+  require (functions.length == records.length)
+  let mut total := 0
+  for (raw, f) in records.zip functions do
+    let identity ← readIdentity raw
+    let expected := (terminals.filter (·.1.caller == identity)).map (·.1.index)
+    let actual := terminalIds f.body
+    require (decide actual.Nodup && expected.length == actual.length && actual.all expected.contains)
+    total := total + actual.length
+  require (total == terminals.length)
+  pure functions
 
 end Compiler.ZigAir.CapturedAggregateCalls

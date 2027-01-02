@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OKcontract Pte. Ltd.
 // SPDX-License-Identifier: Apache-2.0
 -/
+import Compiler.ZigAir.TerminalOperands
 import Compiler.ZigAir.StaticRecordTable
 import Compiler.ZigAir.StaticByteSlice
 import Compiler.ZigAir.AggregatePrimitives
@@ -25,6 +26,7 @@ def evalArgument (env : Env) (state : State) : CallArgument → Except Fault Reg
   | .inr literal => (literal.resolve state).map Register.value
 
 inductive Prim where
+  | terminal (arguments : TerminalSafety.Arguments)
   | local (operation : AggregateCall.Prim)
   | alignedByteArrayArgument (index bytes alignment : Nat)
   | contextSlotCast (image : Ty) (source : Ref)
@@ -97,6 +99,7 @@ private def runTarget (targets : Array Runner) (target : Nat) (operands : Except
 def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
     (env : Env) (state : State) : Except Fault Register × State :=
   match operation with
+  | .terminal arguments => arguments.eval env state
   | .alignedByteArrayArgument index bytes alignment =>
     (do
       let type := Ty.pointer false false (.array bytes StaticByteSlice.byte)

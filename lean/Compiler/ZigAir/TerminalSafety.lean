@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Compiler.ZigAir.CapturedAggregateCalls
+import Compiler.ZigAir.CapturedCallMachine
+import Compiler.ZigAir.AggregateCallClosure
 
 /-! Opt-in terminal dispatch for authenticated AIR. The authority is supplied
 independently of the instruction being interpreted. A missing match means
@@ -8,10 +9,6 @@ namespace Compiler.ZigAir.TerminalSafety
 open Memory AggregateAir Captured
 open CapturedCallMachine (Identity readIdentity)
 
-inductive Arguments where
-  | empty
-  | words (first second : Nat)
-  | message (bytes : List UInt8)
 
 structure Site where
   caller : Identity
@@ -82,22 +79,15 @@ def decode (site : Site) (caller target : Raw) : Option Dispatch := do
   | _, _, _ => none
   pure ⟨site⟩
 
-private def readWord (env : Env) (index : Nat) : Except Fault Unit := do
-  let .value (.scalar (.int false 64 _)) ← (Ref.local index).eval env | throw .malformed
-  pure ()
+def operands (dispatch : Dispatch) (env : Env) (state : State) : Except Fault Unit :=
+  dispatch.site.arguments.check env state
 
-def operands (dispatch : Dispatch) (env : Env) (state : State) : Except Fault Unit := do
-  match dispatch.site.arguments with
-  | .empty => pure ()
-  | .words first second =>
-    readWord env first
-    readWord env second
-  | .message bytes =>
-    -- Resolve the whole immutable object before dispatch. The other
-    -- argument is the checked null constant and needs no register read.
-    let literal : StaticByteSlice.Literal := ⟨bytes ++ [0]⟩
-    let _ ← literal.resolve state
-    pure ()
+theorem linkedDispatch (d : Dispatch) (env : Env) (state : State) (targets args) :
+    (AggregateCallClosure.Prim.terminal d.site.arguments).eval targets args env state =
+      match operands d env state with
+      | .error fault => (.error fault, state)
+      | .ok () => (.error (.scalar .safetyPanic), state) := by
+  rfl
 
 abbrev Op := Sum AggregateCallClosure.Prim Dispatch
 abbrev Code := Control.Code Ty Op Ref
