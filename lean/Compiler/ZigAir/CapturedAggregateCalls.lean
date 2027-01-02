@@ -336,6 +336,10 @@ private def byteCastOrPointerComparison (input : Input) (inst : Raw) (tag : Stri
     let value := reference (← Captured.reference operand)
     match source, result with
     | .array 4 (.scalar (.int false 8)), .scalar (.int false 32) => pure (.bytesToU32 value)
+    | .array 8 (.scalar (.int false 8)), .scalar (.int false 64) =>
+      -- Preserve the byte register through the existing little-endian
+      -- word decoder. A scalar bitcast cannot read an aggregate register.
+      pure (.local (.primitive (.bytesToWord value)))
     | .pointer _ true child, .scalar (.int false 64) =>
       require child.layout.isSome
       pure (.manyPointerAddress child value)
