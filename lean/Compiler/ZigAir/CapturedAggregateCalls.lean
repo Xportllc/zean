@@ -498,11 +498,72 @@ def staticByteSlice (raw : Raw) : Option StaticByteSlice.Literal := do
     require (byte < 256)
     pure (UInt8.ofNat byte)⟩
 
+/-- Resolve against the complete immutable object, including its final zero.
+Only a direct, read-only pointer to the original array is admitted. -/
+def terminatedPointer (raw : Raw) : Option StaticByteSlice.Literal := do
+  let .object props := raw | none
+  let bytes ← raw.listAt "bytes"
+  require (props.length == 6 && raw.textAt "kind" == some "terminatedBytePointer" &&
+    !bytes.isEmpty && bytes.length ≤ 256 && raw.natAt "length" == some bytes.length &&
+    raw.natAt "sentinel" == some 0)
+  let origin@(.object fields) ← raw.get "origin" | none
+  let pointer ← raw.get "type"
+  require (fields.length == 4 && origin.textAt "kind" == some "unnamedConstant" &&
+    origin.natAt "byteOffset" == some 0 && pointer.equal 32 (← origin.get "pointerType"))
+  let array@(.object keys) ← origin.get "objectType" | none
+  require (keys.length == 5 && array.textAt "kind" == some "array" &&
+    array.natAt "length" == some bytes.length && array.equal 32 (← pointer.get "child"))
+  let sentinel@(.object parts) ← array.get "sentinel" | none
+  let .constant (.scalar (.int false 8 0)) ← Captured.reference sentinel | none
+  require (parts.length == 3 && (← sentinel.get "type").equal 8 (← array.get "child"))
+  let plain ← (← array.replace "sentinel" .null).replace "length" (.number (bytes.length + 1))
+  require ((← typeOf 17 (← pointer.replace "child" plain)) ==
+    .pointer false false (.array (bytes.length + 1) StaticByteSlice.byte))
+  let data ← bytes.mapM fun b => do
+    let n ← b.natural
+    require (n < 256)
+    pure (UInt8.ofNat n)
+  pure ⟨data ++ [0]⟩
+
+/-- A constant alternative carries every declared scalar field exactly once.
+Match the actual tag, which need not be the alternative's ordinal. -/
+def recordUnion (raw : Raw) : Option Value := do
+  let .object props := raw | none
+  let ty ← raw.get "type"
+  let owner@(.taggedUnion _ _ alternatives) ← typeOf 17 ty | none
+  let tag ← raw.natAt "tag"
+  let index ← alternatives.findIdx? (·.1 == tag)
+  let alt ← (← ty.listAt "alternatives")[index]?
+  let child@(.aggregate _ _ members) ← owner.unionPayload tag | none
+  let payload@(.object entries) ← raw.get "payload" | none
+  let declared ← alt.get "type"
+  require (props.length == 4 && raw.textAt "kind" == some "recordUnion" &&
+    entries.length == 3 && payload.textAt "kind" == some "aggregate" &&
+    declared.equal 64 (← payload.get "type"))
+  let fields ← declared.listAt "fields"
+  let values ← payload.listAt "fields"
+  require (!fields.isEmpty && fields.length ≤ 64 && fields.length == members.length &&
+    values.length == fields.length)
+  let items ← (fields.zip values).mapM fun (field, v) => do
+    let offset ← field.natAt "offset"
+    let .object keys := v | none
+    require (keys.length == 3 && v.textAt "kind" == some "constant" &&
+      (← field.get "type").equal 16 (← v.get "type"))
+    let .constant value@(.scalar _) ← Captured.reference v | none
+    require (fieldType child offset == some value.type && value.valid)
+    pure (offset, AggregateAir.Register.value value)
+  let .ok record := AggregateObject.initRecord child items | none
+  let .ok value := TaggedUnion.init owner tag record | none
+  pure value
+
 private def callArgument (table : List Raw) (parameter operand : Raw) :
     Option AggregateCallClosure.CallArgument := do
   require ((← referenceType table operand) == (← typeOf 17 parameter))
   if operand.textAt "kind" == some "staticByteSlice" then
     pure (.inr (← staticByteSlice operand))
+  else if operand.textAt "kind" == some "recordUnion" then
+    require (parameter.equal 128 (← operand.get "type"))
+    pure (.inl (.constant (.value (← recordUnion operand))))
   else pure (.inl (reference (← Captured.reference operand)))
 
 private def refArgument : AggregateCallClosure.CallArgument → Option AggregateAir.Ref
@@ -838,6 +899,14 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     let .pointer _ false child ← referenceType input.table operand | none
     require (properties.length == 5 && child == (← typeOf 17 (← inst.get "type")))
     pure (.aggregate (.local (.primitive (.loadBytes (reference (← Captured.reference operand))))))
+  else if tag == "ptr_elem_ptr" &&
+      (inst.get "lhs" >>= (·.textAt "kind")) == some "terminatedBytePointer" then
+    let .object props := inst | none
+    let literal ← terminatedPointer (← inst.get "lhs")
+    let index ← inst.get "rhs"
+    require (props.length == 6 && (← referenceType input.table index) == usize &&
+      (← typeOf 17 (← inst.get "type")) == .pointer false false StaticByteSlice.byte)
+    pure (.aggregate (.literalElementPointer literal (reference (← Captured.reference index))))
   else if tag == "ptr_elem_ptr" &&
       (inst.get "lhs" >>= (·.textAt "kind")) == some "staticRecordTable" then
     let .object props := inst | none

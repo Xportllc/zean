@@ -57,6 +57,7 @@ inductive Prim where
   | recordInit (type : Ty) (fields : List (Nat × Ref))
   | staticEmptySlice
   | staticElementPointer (table : StaticRecordTable.Table) (index : Ref)
+  | literalElementPointer (literal : StaticByteSlice.Literal) (index : Ref)
   | checkedEnum (decl : Scalar.EnumDecl) (operand : Ref)
   | enumToUnsigned (decl : Scalar.EnumDecl) (operand : Ref)
   | complementU32 (operand : Ref)
@@ -235,6 +236,10 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
   | .staticElementPointer table index =>
     (do let .scalar (.int false 64 number) ← index.value env | .error .malformed
         (table.elementPointer state number.toNat).map Register.value, state)
+  | .literalElementPointer literal index =>
+    (do let .scalar (.int false 64 number) ← index.value env | .error .malformed
+        let view ← literal.resolve state
+        (Memory.sliceElementPointer state view number.toNat).map Register.value, state)
   | .checkedEnum decl ref =>
     (do let .scalar (.int false bits value) ← ref.value env | .error .malformed
         if bits != decl.width || !(decl.isOpenU64 || [8, 32].contains bits) then throw .malformed
