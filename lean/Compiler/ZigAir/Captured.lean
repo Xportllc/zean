@@ -372,7 +372,8 @@ def typeOf : Nat → Raw → Option Ty
       require (["auto", "extern", "packed"].contains container)
       let identity ← raw.get "identity"
       let name ← identity.textAt "name"
-      require (!name.startsWith tuplePrefix)
+      -- Ordinary record certificates reduce this guard in the kernel.
+      require (!tuplePrefix.toList.isPrefixOf name.toList)
       require (!name.isEmpty && !(← identity.textAt "sourceFile").isEmpty &&
         (← identity.textAt "sourceSha256").length == 64)
       let rawLayout ← raw.get "layout"

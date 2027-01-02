@@ -42,3 +42,12 @@ jobs:
           fi
       - name: Portable release checks
         run: zig build check -j1 -Doptimize=fast --maxrss 7516192768 --summary all
+      - name: Retain emitted certificate diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emitted-lean-diagnostics
+          path: |
+            /tmp/zean-emitted-*/control-*.stdout
+            /tmp/zean-emitted-*/control-*.stderr
+          retention-days: 7
