@@ -987,6 +987,17 @@ def decodeTerminals (records : List Raw) (terminals : TerminalTable) :
   for (raw, f) in records.zip functions do
     let identity ← readIdentity raw
     let expected := (terminals.filter (·.1.caller == identity)).map (·.1.index)
+    -- A covered enum can have a synthetic unreachable fallback in the
+    -- ordinary decoder. Require the captured no-return calls independently
+    -- so that fallback cannot conceal an omitted terminal authorization.
+    let mut required := []
+    for (inst, i) in (← raw.listAt "instructions").zipIdx do
+      if inst.boolAt "payloadVisited" == some true &&
+          (inst.get "type" >>= (·.textAt "kind")) == some "noreturn" &&
+          ((inst.get "callee").isSome || ((inst.textAt "tag").getD "").startsWith "call") then
+        require (inst.textAt "tag" == some "call" && inst.natAt "index" == some i)
+        required := i :: required
+    require (required.length == expected.length && required.all expected.contains)
     let actual := terminalIds f.body
     require (decide actual.Nodup && expected.length == actual.length && actual.all expected.contains)
     total := total + actual.length
