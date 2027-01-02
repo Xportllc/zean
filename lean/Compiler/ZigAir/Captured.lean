@@ -263,8 +263,13 @@ def typeOf : Nat → Raw → Option Ty
     | "errorScalar" =>
       let .object fields := raw | none
       let child@(.object childFields) ← raw.get "child" | none
-      let .scalar (type@(.int _ bits)) ← typeOf fuel child | none
-      require (fields.length == 3 && childFields.length == 3 && 0 < bits && bits ≤ 64)
+      let .scalar type ← typeOf fuel child | none
+      -- Keep the declaration in the register type. Equal backing widths
+      -- do not permit substitution of another enum or its raw integer.
+      require (fields.length == 3 && match type with
+        | .int _ bits => childFields.length == 3 && 0 < bits && bits ≤ 64
+        | .enumeration decl => child.textAt "kind" == some "finiteEnum" && decl.width == 32
+        | _ => false)
       pure (.errorScalar type (← errorNames (← raw.get "errors")))
     | "errorObject" =>
       let .object fields := raw | none
@@ -470,11 +475,15 @@ def reference (raw : Raw) : Option Ref := do
     let name ← raw.get "name"
     let payload ← raw.get "payload"
     let result ← if name.isNull then do
-      let .object payloadFields := payload | none
-      let .object payloadType ← payload.get "type" | none
-      require (payloadFields.length == 3 && payloadType.length == 3 &&
-        (← payload.textAt "kind") == "constant")
-      pure (.inr (← scalarLiteral payload))
+      let decoded ← match child with
+        | .enumeration _ => enumLiteral payload
+        | _ => do
+          let .object payloadFields := payload | none
+          let .object payloadType ← payload.get "type" | none
+          require (payloadFields.length == 3 && payloadType.length == 3 &&
+            (← payload.textAt "kind") == "constant")
+          scalarLiteral payload
+      pure (.inr decoded)
     else do
       require payload.isNull
       pure (.inl (← name.text))
