@@ -46,8 +46,9 @@ inductive Field where
 
 inductive Ty where
   | scalar (type : Scalar.Ty)
-  /-- By-value concrete error sets and error unions with void payload.
-  No ABI storage or numeric discriminant is supplied by this type. -/
+  /-- Concrete error sets can occupy a typed leaf on the captured target.
+  Global tags and void error unions stay register-only. No numeric error
+  discriminant is inferred from the declaration order. -/
   | errorValue (kind : ErrorValueKind) (allowed : List String)
   /-- By-value named errors with a scalar success payload and no ABI layout. -/
   | errorScalar (child : Scalar.Ty) (allowed : List String)

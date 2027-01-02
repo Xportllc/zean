@@ -24,6 +24,14 @@ It is not a rule for computing ABI layouts on arbitrary targets. -/
 @[simp] def Ty.leafLayout : Ty → Option Layout
   | .scalar .unit => some ⟨0, 1⟩
   | .scalar .bool => some ⟨1, 1⟩
+  -- The target uses a two-byte error tag. Preserve the declared domain
+  -- and the symbolic name, without granting byte-level conversions.
+  | .errorValue .tag names =>
+    if !names.isEmpty && names.length ≤ 64 && decide names.Nodup &&
+        names.all (fun name => !name.isEmpty && name.utf8ByteSize ≤ 128 &&
+          name.toList.all (fun c => 32 ≤ c.toNat && c.toNat != 127)) then
+      some ⟨2, 2⟩
+    else none
   -- Captured exhaustive two-state SafetyLock tag, not an arbitrary enum ABI.
   | .scalar (.int false 1) => some ⟨1, 1⟩
   | .scalar (.int _ 8) => some ⟨1, 1⟩

@@ -34,7 +34,13 @@ private theorem valid_iff (state : State) : state.valid = true ↔
 theorem layout_alignment_positive (type : Ty) (layout : Layout)
     (shaped : type.layout = some layout) : 0 < layout.alignment := by
   cases type with
-  | errorValue | errorScalar => cases shaped
+  | errorScalar => cases shaped
+  | errorValue kind names =>
+    cases kind with
+    | tag =>
+      simp only [Ty.layout, Ty.leafLayout] at shaped
+      split at shaped <;> cases shaped <;> decide
+    | result | globalTag => cases shaped
   | scalar type =>
     cases type with
     | int signed width =>
