@@ -60,6 +60,7 @@ inductive Prim where
   | checkedEnum (decl : Scalar.EnumDecl) (operand : Ref)
   | enumToUnsigned (decl : Scalar.EnumDecl) (operand : Ref)
   | complementU32 (operand : Ref)
+  | complementU64 (operand : Ref)
   | widenErrorTag (operand : Ref)
   | bytesToU32 (operand : Ref)
   | compareBytePointers (equal : Bool) (left right : Ref)
@@ -246,6 +247,9 @@ def Prim.eval (operation : Prim) (targets : Array Runner) (args : List Register)
   | .complementU32 ref =>
     (do let .scalar (.int false 32 value) ← ref.value env | .error .malformed
         pure (.value (.scalar (.int false 32 (4294967295 - value)))), state)
+  | .complementU64 ref =>
+    (do let .scalar (.int false 64 value) ← ref.value env | .error .malformed
+        pure (.value (.scalar (.int false 64 (18446744073709551615 - value)))), state)
   | .widenErrorTag ref =>
     (do let .errorValue .tag _ (some name) ← ref.value env | .error .malformed
         pure (.value (.errorValue .globalTag [] (some name))), state)

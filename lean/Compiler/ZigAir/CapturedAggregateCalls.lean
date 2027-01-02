@@ -806,6 +806,13 @@ private def operation (earlier : List (Entry loops)) (input : Input)
     let operand ← inst.get "operand"
     require (props.length == 5 && (← referenceType input.table operand) == .scalar (.int false 32))
     pure (.aggregate (.complementU32 (reference (← Captured.reference operand))))
+  else if tag == "not" && (inst.get "type" >>= typeOf 17) == some (.scalar (.int false 64)) then
+    let .object props := inst | none
+    let operand ← inst.get "operand"
+    require (props.length == 5)
+    unsignedWord (← inst.get "type")
+    unsignedWord (← referenceTypeRaw input.table operand)
+    pure (.aggregate (.complementU64 (reference (← Captured.reference operand))))
   else if tag == "bit_cast" &&
       (inst.get "type" >>= (·.textAt "kind")) == some "globalErrorSet" then
     let .object properties := inst | none
